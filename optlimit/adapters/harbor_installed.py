@@ -330,7 +330,14 @@ class OptlimitCodex(_RobustInstall, Codex):
         self._resume = False
 
     def build_cli_flags(self) -> str:
-        return " ".join([f for f in [super().build_cli_flags(), *self._compaction_flags] if f])
+        extra = []
+        if os.environ.get("OPTLIMIT_CODEX_CUSTOM_PROVIDER") or os.environ.get("QP_CODEX_CUSTOM_PROVIDER"):
+            # Self-hosted models (vLLM): Harbor 0.25 keeps Codex's built-in "openai" provider, so Codex
+            # compacts remotely (compaction_trigger item), which vLLM rejects (500 "'role'").  A custom
+            # provider makes Codex compact locally with its own summary request.
+            extra = ['-c model_provider=\'"harbor"\'',
+                     '-c "model_providers.harbor={name=\\"harbor\\",base_url=\\"$OPENAI_BASE_URL\\",wire_api=\\"responses\\"}"']
+        return " ".join([f for f in [super().build_cli_flags(), *self._compaction_flags, *extra] if f])
 
     async def exec_as_agent(self, environment, command: str, env=None, cwd=None, timeout_sec=None):
         # stock Harbor >= 0.20 builds `codex exec resume --last` itself (its native resume()); the LHTB
@@ -339,10 +346,28 @@ class OptlimitCodex(_RobustInstall, Codex):
             restore = ('if [ -d /logs/agent/sessions ]; then mkdir -p "$CODEX_HOME" && '
                        'cp -R /logs/agent/sessions "$CODEX_HOME/sessions"; fi; ')
             command = restore + command.replace(" -- ", " resume --last -- ", 1)
+        # images that set XDG_CONFIG_HOME make nvm install outside $HOME/.nvm, so Harbor's Codex install
+        # fails with "NVM failed to load"
+        if "nvm-sh/nvm" in command and "unset XDG_CONFIG_HOME" not in command:
+            command = "unset XDG_CONFIG_HOME; " + command
+        sp = getattr(self, "_stdin_prompt", None)
+        if sp and f"-- {sp} 2>&1 </dev/null" in command:
+            command = command.replace(f"-- {sp} 2>&1 </dev/null", "-- - 2>&1 </tmp/ol_prompt.txt", 1)
         return await super().exec_as_agent(environment, command, env=env, cwd=cwd, timeout_sec=timeout_sec)
 
     async def run(self, instruction, environment, context) -> None:
         self._environment = environment
+        self._stdin_prompt = None
+        if ((os.environ.get("OPTLIMIT_PROMPT_STDIN") or os.environ.get("QP_PROMPT_STDIN"))
+                and len(instruction.encode()) > 100000):
+            # an instruction above ~128K bytes cannot be one argv entry ("Argument list too long"):
+            # upload it and let `codex exec -- -` read it from stdin
+            import tempfile
+            with tempfile.NamedTemporaryFile("w", suffix=".txt", delete=False) as fh:
+                fh.write(instruction)
+            await environment.upload_file(fh.name, "/tmp/ol_prompt.txt")
+            os.unlink(fh.name)
+            self._stdin_prompt = shlex.quote(instruction)
         await super().run(instruction, environment, context)
         _mark_completed(context)
 

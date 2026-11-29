@@ -79,6 +79,13 @@
       "uncached": 0.15,
       "output": 0.47,
       "_source": "Alias of qwen3.8-flash (implicit cache) for configs that name the open-weight checkpoint; served through Alibaba Cloud it is billed as qwen3.8-flash."
+    },
+    "inkling-2-mini-deepinfra": {
+      "read": 0.015,
+      "write": 0.075,
+      "uncached": 0.075,
+      "output": 0.3,
+      "_source": "OpenRouter listing for Inkling 2 Mini, provider DeepInfra, pasted by the user 2026-11-27: input $0.075, output $0.30, cache read $0.015 per M. No separate cache-write price listed, so write = input. alpha 5.0, beta 20.0."
     }
   }
 }

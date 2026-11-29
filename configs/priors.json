@@ -157,6 +157,17 @@
    "gamma": 1.73,
    "summary_out": 2660,
    "_detail": "Summary output median 2659; next-window uncached median 2664; first prompt of later windows median 15.3K -> cached prefix ~12.6K; uncached fraction of the summary input 0.081 -> gamma 1.73. g mean 5314 (median 4322). codex-luna-hub (Hub trajectories at max) had Lp 2900 right but borrowed summary_out 4500 from codex-hub and gamma 1.0."
+  },
+  "codex-inkling-deepswe": {
+   "source": "calib_reread.py over qf_ipds1 qf_ipds2 qf_ipds3 (135 windows after a compaction, prices inkling-2-mini-deepinfra)",
+   "Lp": 4837,
+   "L0": 11800,
+   "g": 1489,
+   "m": 1,
+   "gamma": 4.62,
+   "summary_out": 6309,
+   "_detail": "re-read calls per compaction: scan all 6.97 (first-command rule 6.77, content rule 15.38) at K 28.1 turns/window; natural rate 0.000/turn subtracted -> 6.97. Lp / summary_out / g / gamma measured in the same runs; other fields copied from codex-hub.",
+   "reread_turns": 6.97
   }
  }
 }
