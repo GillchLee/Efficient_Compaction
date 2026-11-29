@@ -142,6 +142,19 @@ def create_app(cfg: ProxyConfig) -> Starlette:
     env_run = cfg.env_run or DockerExec().run
     rejects: dict[str, int] = {}
     reject_ts: dict[str, float] = {}
+    # Per-session dollar budget (off unless OPTLIMIT_COST_BUDGET_USD is set; Responses dialect only).
+    # OPTLIMIT_BUDGET_PRICES = "read,uncached_input,output" in $ per million tokens.  Once a session has
+    # spent the budget, its next main-loop request is not forwarded: a short tool-less request is sent
+    # upstream instead and its answer relayed, so the harness sees a final message and ends its run.
+    try:
+        budget_usd = float(os.environ.get("OPTLIMIT_COST_BUDGET_USD") or 0)
+        b_read, b_unc, b_out = (float(x) for x in (os.environ.get("OPTLIMIT_BUDGET_PRICES") or "0,0,0").split(","))
+    except Exception:
+        logger.exception("bad OPTLIMIT_COST_BUDGET_USD / OPTLIMIT_BUDGET_PRICES; budget off")
+        budget_usd, b_read, b_unc, b_out = 0.0, 0.0, 0.0, 0.0
+    spent: dict[str, float] = {}              # dollars per session (all calls with usage)
+    STOP_TEXT = ("Reply with exactly this sentence and nothing else: "
+                 "The inference budget for this task is exhausted; stopping here.")
 
     def attach_orphan(key: str, kind: str) -> str | None:
         """Session to charge an orphan summary call to (a session mid-compaction), or None."""
@@ -313,6 +326,25 @@ def create_app(cfg: ProxyConfig) -> Starlette:
                 reject_ts[key] = time.monotonic()
                 logger.info("reject %s session=%s turn=%d est=%d", req_id, key[:12], ctl.session(key).turn_idx, est)
                 return JSONResponse(err, status_code=status)
+            if budget_usd > 0 and kind == "main" and dialect.name == "responses" and spent.get(key, 0.0) >= budget_usd:
+                stop_body = {"model": cfg.model_rewrite.get(body.get("model"), body.get("model")),
+                             "input": [{"type": "message", "role": "user",
+                                        "content": [{"type": "input_text", "text": STOP_TEXT}]}],
+                             "stream": bool(body.get("stream")), "store": False, "max_output_tokens": 2000}
+                meta.update({"action": "budget_stop", "spent_usd": round(spent.get(key, 0.0), 5), "budget_usd": budget_usd})
+                try:
+                    sreq = client.build_request("POST", upstream_for(path), headers=fwd_headers(request, dialect.name),
+                                                content=json.dumps(stop_body).encode("utf-8"))
+                    sresp = await client.send(sreq, stream=True)
+                except httpx.HTTPError as exc:
+                    logger.error("budget stop: upstream error: %s", exc)
+                    return JSONResponse({"error": {"message": f"optlimit upstream error: {exc}"}}, status_code=502)
+                meta.update({"status": sresp.status_code, "latency_ms": round((time.monotonic() - t0) * 1000)})
+                rec.write(meta)
+                logger.info("budget_stop %s session=%s spent=%.4f", req_id, key[:12], spent.get(key, 0.0))
+                sh = {k: v for k, v in sresp.headers.items() if k.lower() not in _STRIP_RESP}
+                return StreamingResponse(sresp.aiter_bytes(), status_code=sresp.status_code, headers=sh,
+                                         background=BackgroundTask(sresp.aclose))
             changed = dialect.prepare_request(body) or changed
             if cfg.rewrite_api_compaction and kind == "main":
                 L, _ = ctl.limit(ctl.session(key))
@@ -385,6 +417,10 @@ def create_app(cfg: ProxyConfig) -> Starlette:
                 # the harness's own compaction call: feeds the learned Lp / O_s / gamma terms (C)
                 ctl.note_summary_usage(key, float(u["prompt"]), cached=float(u.get("cached") or 0),
                                        completion=float(u.get("output") or 0))
+            if budget_usd > 0 and u.get("prompt") is not None:
+                c_ = float(u.get("cached") or 0); p_ = float(u["prompt"]); o_ = float(u.get("output") or 0)
+                spent[key] = spent.get(key, 0.0) + (c_ * b_read + max(p_ - c_, 0.0) * b_unc + o_ * b_out) / 1e6
+                meta["spent_usd"] = round(spent[key], 5)
             meta.update({
                 "action": "forwarded", "status": status,
                 "prompt": u.get("prompt"), "cached": u.get("cached"), "cache_write": u.get("cache_write"),

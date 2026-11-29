@@ -299,3 +299,44 @@ async def test_orphan_summary_call_is_charged_to_the_compacting_session(tmp_path
     recs = [json.loads(l) for l in open(cfg.log_path)]
     orphan = [r for r in recs if r.get("orphan_session")]
     assert len(orphan) == 1 and orphan[0]["session"] == main_key and orphan[0]["kind"] == "summary"
+
+
+def test_cost_budget_stops_session(monkeypatch, tmp_path):
+    """OPTLIMIT_COST_BUDGET_USD: after the budget is spent, the next main request gets a tool-less final answer."""
+    monkeypatch.setenv("OPTLIMIT_COST_BUDGET_USD", "0.002")
+    monkeypatch.setenv("OPTLIMIT_BUDGET_PRICES", "0.015,0.075,0.30")
+    seen = []
+
+    def upstream(request: httpx.Request):
+        body = json.loads(request.content)
+        seen.append(body)
+        stop = "exhausted" in json.dumps(body.get("input"))
+        usage = {"input_tokens": 30 if stop else 40000,
+                 "input_tokens_details": {"cached_tokens": 0 if stop else 30000},
+                 "output_tokens": 20 if stop else 500, "total_tokens": 0}
+        events = [{"type": "response.output_item.done",
+                   "item": {"type": "message", "role": "assistant",
+                            "content": [{"type": "output_text", "text": "stopmsg" if stop else "ok"}]}},
+                  {"type": "response.completed", "response": {"id": "r1", "usage": usage}}]
+        data = "".join(f"event: {e['type']}\ndata: {json.dumps(e)}\n\n" for e in events).encode()
+        return httpx.Response(200, headers={"content-type": "text/event-stream"}, content=data)
+
+    log = tmp_path / "proxy.jsonl"
+    app = create_app(ProxyConfig(openai_upstream="http://up", trigger="off", log_path=str(log),
+                                 transport=httpx.MockTransport(upstream)))
+
+    def req():
+        return {"model": "m", "instructions": "sys", "stream": True, "tools": [{"type": "function", "name": "shell"}],
+                "input": [{"type": "message", "role": "user", "content": [{"type": "input_text", "text": "Do the task."}]}]}
+
+    from starlette.testclient import TestClient
+    with TestClient(app) as c:
+        texts = [c.post("/v1/responses", json=req(), headers={"x-codex-thread-id": "T1"}).text for _ in range(3)]
+        other = c.post("/v1/responses", json=req(), headers={"x-codex-thread-id": "T2"}).text
+    # each call costs (30000*0.015 + 10000*0.075 + 500*0.30) / 1e6 = $0.00135: two calls pass, the third is stopped
+    assert ["stopmsg" in t for t in texts] == [False, False, True]
+    assert "stopmsg" not in other                      # the budget is per session
+    assert "tools" not in seen[2] and seen[2]["max_output_tokens"] == 2000
+    recs = [json.loads(line) for line in log.read_text().splitlines()]
+    assert [r["action"] for r in recs if r["session"] == "cx:T1"] == ["forwarded", "forwarded", "budget_stop"]
+    assert recs[1]["spent_usd"] == pytest.approx(0.0027)
