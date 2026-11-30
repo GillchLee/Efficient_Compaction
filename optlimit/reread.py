@@ -18,6 +18,17 @@ A call counts as a re-read when it is a read-type call (cat/sed -n/head/rg/grep/
 or a Read/Grep/Glob tool) that names a file path which already appeared in a call of an earlier
 window and has not appeared yet in the current one.  It is a heuristic over command text: reading
 back a file after editing it is included.
+
+rule "broad" (RereadTracker(rule="broad"), ControllerConfig.reread_rule; default "file" = the rule above)
+adds, in a window after a compaction and only before the window's first edit:
+* continuation: a further read of a file this window already re-read (`sed -n 1,100p a.go` then
+  `sed -n 100,200p a.go`; the file rule counts only the first), and
+* state check: `git status` / `git diff` without a file path (re-checking the agent's own changes).
+Writes to /tmp (`./sol < in > /tmp/out.txt`) are not edits under "broad", so a test run does not close
+the before-first-edit phase.  Replay 2026-11-30 (Inkling 2 Mini + Codex, DeepSWE, 881 windows): 20.5
+flagged calls per window vs 8.7 for the file rule; the calls a compaction adds (formula vs native,
+14.8 per compaction) are all of these kinds, the rest being what the agent also does without a
+compaction (~35% of calls), which "broad" does not subtract -- it errs high on purpose.
 """
 from __future__ import annotations
 
@@ -59,12 +70,26 @@ def command_text(name: str, text: str) -> str:
     return text
 
 
-def classify_call(name: str, text: str) -> tuple[bool, bool, list[str]]:
-    """(is_read, is_edit, paths) of one tool call from its tool name and raw arguments."""
+CMD_SPLIT = re.compile(r"&&|\|\||;|\||\n")
+GIT_STATE = re.compile(r"^\s*(?:cd\s+\S+\s*&&\s*)?git\s+(?:-C\s+\S+\s+)?(?:status|diff)\b")
+TMP_WRITE = re.compile(r">>?\s*/(?:tmp|dev/null)\S*")
+
+
+def classify_call(name: str, text: str, scan: str = "first", rule: str = "file") -> tuple[bool, bool, list[str]]:
+    """(is_read, is_edit, paths) of one tool call from its tool name and raw arguments.
+
+    scan "first" tests only the first command of a script (the original rule); "all" tests every
+    command (`a && b; c | d`, one per line), so `cd x && echo --- && sed -n ...` or a script that
+    fetches several files counts as a read (2026-11-25: the first-command rule missed about half
+    of the re-read calls of parallel fetch scripts).  rule "broad": a redirect into /tmp or
+    /dev/null is not an edit (see the module doc)."""
     lname = (name or "").lower()
     cmd = command_text(name, text or "")
-    is_edit = lname in EDIT_TOOLS or bool(EDIT_TXT.search(text or ""))
+    etext = TMP_WRITE.sub("", text or "") if rule == "broad" else (text or "")
+    is_edit = lname in EDIT_TOOLS or bool(EDIT_TXT.search(etext))
     is_read = not is_edit and (lname in READ_TOOLS or bool(READ_CMD.match(cmd)))
+    if scan == "all" and not is_edit and not is_read:
+        is_read = any(READ_CMD.match(seg) for seg in CMD_SPLIT.split(cmd))
     paths = PATCH_FILE.findall(text or "") if "*** " in (text or "") else []
     paths += PATH.findall(text or "")
     out, seen = [], set()
@@ -88,6 +113,10 @@ class _Snap:
 
 @dataclass
 class RereadTracker:
+    scan: str = "first"           # classify_call scan mode: "first" command only | "all" commands of a script
+    rule: str = "file"            # "file" | "broad" (+ continuation and git status/diff before the first edit), see module doc
+    calls: int = 0                # model calls of the current window (close_turn calls)
+    last_calls: int = 0           # model calls of the window start_window() just closed
     decay: float = 0.5            # score of a file is halved every window it is not re-read / touched
     drop_below: float = 0.25
     window: int = 0
@@ -109,6 +138,7 @@ class RereadTracker:
     _edited_now: set = field(default_factory=set)      # files edited in the current window
     _seen_ids: set = field(default_factory=set)
     _pending_turn: bool = False                        # a re-read was seen among the calls of the last response
+    _edit_seen_now: bool = False                       # an edit happened in the current window (rule "broad")
     history: list = field(default_factory=list)        # (window, reread_turns, reread_cost) of finished windows
     # re-orientation phase of the current window: model calls from the window start up to (not including)
     # the first call that edits a file.  Measurement only (docs/parallel_reorientation.md 3.2).
@@ -148,7 +178,7 @@ class RereadTracker:
         self.seq += 1
         for d in WORKDIR.findall(text or ""):
             self.workdirs[d] = self.workdirs.get(d, 0) + 1
-        is_read, is_edit, paths = classify_call(name, text)
+        is_read, is_edit, paths = classify_call(name, text, self.scan, self.rule)
         files = [self.canon(p) for p in paths]
         if is_edit:
             self.phase_open = False
@@ -157,6 +187,7 @@ class RereadTracker:
         if is_read:
             self._turn_files.update(files)
         reread = False
+        already = set(self._reread_now)
         if is_read:
             for f in files:
                 prev = self.last_seen.get(f)
@@ -167,7 +198,14 @@ class RereadTracker:
                 snap = _Snap(self.seq, command_text(name, text)[:2000], output, tuple(files))
                 for f in files:
                     self.snaps[f] = snap
+        if (self.rule == "broad" and not reread and not is_edit and self.window > 0
+                and not self._edit_seen_now):
+            if is_read and any(f in already for f in files):
+                reread = True                                       # continuation of a re-read file
+            elif not paths and any(GIT_STATE.match(seg) for seg in CMD_SPLIT.split(command_text(name, text or ""))):
+                reread = True                                       # git status / diff: own changes again
         if is_edit:
+            self._edit_seen_now = True
             for f in files:
                 self.last_edit[f] = self.seq
                 self._edited_now.add(f)
@@ -181,6 +219,7 @@ class RereadTracker:
     def close_turn(self, cost: float = 0.0) -> bool:
         """Call once per model call after feeding the tool calls it issued; `cost` is that call's cost."""
         hit, self._pending_turn = self._pending_turn, False
+        self.calls += 1
         if self._turn_calls:
             self._turns_now += 1
             if self._turns_now == 1:
@@ -228,10 +267,12 @@ class RereadTracker:
                 self.score.setdefault(f, 0.5)
         self.hot = self._reread_now & self._edited_now
         self.window += 1
+        self.last_calls, self.calls = self.calls, 0
         self.reread_turns, self.reread_cost = 0, 0.0
         self._reread_now, self._touched_now, self._edited_now, self.carried = set(), set(), set(), set()
         self.whole = set()
         self._pending_turn = False
+        self._edit_seen_now = False
         return done
 
     # ------------------------------------------------------------ File Carry-over (optlimit/carry.py)

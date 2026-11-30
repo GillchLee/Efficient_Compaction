@@ -11,8 +11,9 @@ directory: `optlimit/` of this repository on `PYTHONPATH`, job outputs under `jo
   `OPTLIMIT_BUDGET_PRICES=0.015,0.075,0.30` and a dataset copy whose collect command commits pending work).
 - `configs/inkling_rows.json` — the prior and price rows the configs refer to.
 - `cmp3.py`, `cmp_arms.py`, `why_fixed.py`, `lim_by_task.py`, `turn_breakdown.py`, `long_status.py`,
-  `calib_reread.py`, `cc_accuracy.py`, `cc_noprior_replay.py`, `rr_online_replay.py`, `qf_summary.py`,
+  `cc_accuracy.py`, `cc_noprior_replay.py`, `rr_online_replay.py`, `qf_summary.py`,
   `mk_cand.py` — analysis and config helpers (usage in the first lines of each file).
+- `calib_reread.py` moved to `analysis/calib_reread.py` (2026-11-30, with the broad re-read rule).
 - `runs/chain_cmp_*.sh` — the launch chains. The host address and the directory were replaced by
   `OPTLIMIT_PROXY_HOST` / `PROBE_DIR`; the scripts were not run again after that edit.
 

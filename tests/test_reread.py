@@ -637,3 +637,112 @@ def test_calibration_row_from_a_pilot_log(tmp_path):
     row = calibrate.prior_row(calibrate.measure([r for r in rows if r["kind"] == "main"][:8], 40),
                               {"Lp": 1700, "L0": 11500, "g": 2000, "m": 1, "gamma": 1.4, "summary_out": 1700}, "t")
     assert row["g"] == 4_000 and row["Lp"] == 1700 and "Lp" in row["_from_base"] and "g" not in row["_from_base"]
+
+
+# ------------------------------------------------------------ scan "all" and rule "broad" (2026-11-30)
+def _cmd(c):
+    return 'tools.exec_command({cmd:"%s"})' % c
+
+
+def _after_one_compaction(**kw):
+    t = RereadTracker(**kw)
+    t.observe(None, "exec", _cmd("cat src/a.go"), "A")
+    t.observe(None, "exec", _cmd("cat src/b.go"), "B")
+    t.close_turn()
+    t.start_window()
+    return t
+
+
+def test_defaults_are_scan_first_and_rule_file():
+    t = RereadTracker()
+    assert (t.scan, t.rule) == ("first", "file")
+    script = _cmd("cd /app && echo --- && sed -n 1,5p src/a.py")
+    assert classify_call("exec", script) == classify_call("exec", script, "first", "file")
+    assert classify_call("exec", script)[0] is False                  # first command only: not a read
+    assert classify_call("exec", script, scan="all")[0] is True       # any command of the script
+    # a test run writing to /tmp is an edit under the default rule (unchanged)
+    assert classify_call("exec", _cmd("./sol < in.txt > /tmp/out.txt"))[1] is True
+
+
+def test_tmp_and_devnull_redirects_are_not_edits_under_broad():
+    run = _cmd("./sol < in.txt > /tmp/out.txt")
+    assert classify_call("exec", run, rule="file")[1] is True
+    assert classify_call("exec", run, rule="broad")[1] is False
+    assert classify_call("exec", _cmd("make test >> /dev/null"), rule="broad")[1] is False
+    assert classify_call("exec", _cmd("echo x > notes.txt"), rule="broad")[1] is True   # other files still are
+    assert classify_call("exec", _cmd("sed -i s/a/b/ src/a.go"), rule="broad")[1] is True
+
+
+def test_broad_counts_continuation_reads_of_a_reread_file():
+    broad, file = _after_one_compaction(rule="broad"), _after_one_compaction()
+    for t in (broad, file):
+        t.hits = [t.observe(None, "exec", _cmd("sed -n 1,100p src/a.go"), "A1"),
+                  t.observe(None, "exec", _cmd("sed -n 100,200p src/a.go"), "A2"),
+                  t.observe(None, "exec", _cmd("cat src/new.go"), "N")]   # never seen before: no re-read
+    assert file.hits == [True, False, False]
+    assert broad.hits == [True, True, False]
+    # after the window's first edit, a continuation is no longer counted
+    broad.observe(None, "exec", 'tools.apply_patch("*** Begin Patch\\n*** Update File: src/b.go\\n@@")', "Done")
+    assert broad.observe(None, "exec", _cmd("sed -n 200,300p src/a.go"), "A3") is False
+    broad.close_turn()
+    broad.start_window()                       # the next window starts before its first edit again
+    broad.observe(None, "exec", _cmd("cat src/a.go"), "A")
+    assert broad.observe(None, "exec", _cmd("sed -n 1,10p src/a.go"), "A") is True
+
+
+def test_broad_counts_pathless_git_status_and_diff_before_the_first_edit_only():
+    t = _after_one_compaction(rule="broad")
+    assert t.observe(None, "exec", _cmd("git status"), "clean") is True
+    assert t.observe(None, "exec", _cmd("cd /app && git diff"), "") is True
+    assert t.observe(None, "exec", _cmd("git -C /app diff --stat"), "") is True
+    assert t.observe(None, "exec", _cmd("git log -3"), "") is False                  # not a state check
+    # a test run into /tmp does not end the before-first-edit phase under broad
+    assert t.observe(None, "exec", _cmd("./sol < in.txt > /tmp/out.txt"), "") is False
+    assert t.observe(None, "exec", _cmd("git status --short"), "") is True
+    t.observe(None, "exec", _cmd("sed -i s/x/y/ src/b.go"), "")                      # first edit
+    assert t.observe(None, "exec", _cmd("git status"), "") is False
+    assert t.observe(None, "exec", _cmd("git diff"), "") is False
+    # the file rule never counts them, and window 0 does not either
+    f = _after_one_compaction()
+    assert f.observe(None, "exec", _cmd("git status"), "") is False
+    w0 = RereadTracker(rule="broad")
+    assert w0.observe(None, "exec", _cmd("git status"), "") is False
+
+
+def test_window_call_counts():
+    t = RereadTracker()
+    for _ in range(3):
+        t.close_turn()
+    assert (t.calls, t.last_calls) == (3, 0)
+    t.start_window()
+    assert (t.calls, t.last_calls) == (0, 3)
+    t.close_turn()
+    t.start_window()
+    assert (t.calls, t.last_calls) == (0, 1)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("rule", ["file", "broad"])
+async def test_proxy_tracker_follows_reread_rule(tmp_path, rule):
+    """ControllerConfig.reread_rule reaches the proxy's tracker: git status after a compaction is flagged under broad only."""
+    async def upstream(request):
+        return JSONResponse({"id": "r", "object": "response", "output": [],
+                             "usage": {"input_tokens": 12000, "input_tokens_details": {"cached_tokens": 11000},
+                                       "output_tokens": 100, "total_tokens": 12100}})
+
+    cfg = ProxyConfig(trigger="off", log_path=str(tmp_path / "log.jsonl"),
+                      controller=ControllerConfig(mode="fixed", fixed_limit=80000, reread_rule=rule),
+                      transport=httpx.ASGITransport(app=Starlette(routes=[Route("/v1/responses", upstream, methods=["POST"])])))
+    app = create_app(cfg)
+    task = {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "port the service"}]}
+    h1, h2 = ({"x-client-request-id": "T", "x-codex-window-id": f"T:{i}"} for i in range(2))
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://p") as c:
+        w0 = [task] + _exec("a", "cat src/a.rs", "A-contents")
+        await c.post("/v1/responses", json={"model": "m", "input": w0}, headers=h1)
+        await c.post("/v1/responses", json={"model": "m", "input": w0 + [{"type": "compaction_trigger"}]}, headers=h1)
+        cmp1 = {"type": "compaction", "id": "cmp_1", "encrypted_content": "x"}
+        await c.post("/v1/responses", json={"model": "m", "input": [task, cmp1]}, headers=h2)      # window 1 starts
+        w1 = [task, cmp1] + _exec("b", "git status", "clean")
+        await c.post("/v1/responses", json={"model": "m", "input": w1}, headers=h2)
+    recs = [json.loads(l) for l in open(tmp_path / "log.jsonl")]
+    assert bool(recs[3].get("reread_turn")) is (rule == "broad")

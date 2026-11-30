@@ -115,7 +115,7 @@ class OptlimitTerminus2(HandoffPromptsMixin, Terminus2):
         self._ol_seen = None          # last UsageInfo object the controller has consumed
         self._ol_usage = None         # usage of the last main response (stock Harbor: Chat has no last_usage)
         self._ol_boundary = False     # a summarization happened: the next prompt starts a window
-        self._ol_rr = RereadTracker()  # re-reads after a compaction (cost term; carry-over when carry_files > 0)
+        self._ol_rr = RereadTracker(scan=self._ol_cfg.reread_scan, rule=self._ol_cfg.reread_rule)  # re-reads after a compaction (cost term; carry-over when carry_files > 0)
         self._ol_dirs: list[str] = []  # directories the agent cd'ed to, newest first
         self._ol_path = Path(logs_dir) / "optlimit_decisions.jsonl"
         self.logger.info(f"optlimit controller: {self._ol_cfg}; handoff: {self._handoff or 'stock'}")
@@ -217,7 +217,7 @@ class OptlimitTerminus2(HandoffPromptsMixin, Terminus2):
             self._ol_boundary = True
             w, turns, cost = self._ol_rr.start_window()
             if w >= 1:
-                self._ctl.note_reread(self._ol_key, turns, cost)
+                self._ctl.note_reread(self._ol_key, turns, cost, self._ol_rr.last_calls)
             rec["reread_window"] = {"window": w, "turns": turns, "cost": round(cost)}
             if w >= 1:
                 rec["phase_window"] = dict(self._ol_rr.last_phase)

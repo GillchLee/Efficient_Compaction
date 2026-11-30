@@ -244,3 +244,81 @@ def test_learning_drops_the_prior_after_the_first_compaction_by_default():
     # only the last three observations count
     recent.session("s").so_obs.extend([1000.0, 2000.0, 3000.0])
     assert recent.summary_out(recent.session("s")) == 2000
+
+
+# ------------------------------------------------------------ calibrated re-read options (2026-11-30)
+import pytest  # noqa: E402
+
+from optlimit.controller import config_from_spec  # noqa: E402
+
+
+def test_reread_option_validation_and_defaults():
+    c = ControllerConfig()
+    assert (c.reread_rule, c.reread_scan, c.reread_agg) == ("file", "first", "mean")
+    assert (c.reread_natural_rate, c.reread_prior_weight, c.reread_recent) == (0.0, 1.0, 0)
+    assert ControllerConfig(reread_rule="broad").reread_rule == "broad"
+    for bad in ({"reread_rule": "wide"}, {"reread_scan": "some"}, {"reread_agg": "median"}):
+        with pytest.raises(ValueError):
+            ControllerConfig(**bad)
+
+
+def test_reread_agg_max_and_recent():
+    ctl = LimitController(ControllerConfig(reread_turns=3.5, learn_recent=3, reread_agg="max"))
+    s = ctl.session("s")
+    assert ctl.reread_turns_hat(s) == (3.5, 0)
+    for n in (2, 5, 1, 1):
+        ctl.note_reread("s", n, 1000.0 * n)
+    assert ctl.reread_turns_hat(s) == (5.0, 3)                 # max of the last 3 windows and the prior
+    ctl.cfg.reread_prior_weight = 0.0
+    ctl.cfg.reread_recent = 1
+    assert ctl.reread_turns_hat(s) == (1.0, 1)                 # last window only, no prior floor
+    ctl.cfg.reread_recent = 2
+    assert ctl.reread_turns_hat(s) == (1.0, 2)
+    ctl.cfg.reread_prior_weight = 1.0
+    assert ctl.reread_turns_hat(s) == (3.5, 2)                 # the prior is a floor
+    ctl.cfg.reread_agg = "mean"
+    assert ctl.reread_turns_hat(s) == (pytest.approx((3.5 + 2) / 3), 2)
+    ctl.cfg.reread_prior_weight = 2.0
+    assert ctl.reread_turns_hat(s)[0] == pytest.approx((7 + 2) / 4)
+
+
+def test_reread_agg_max_in_the_cost_term():
+    ctl = LimitController(ControllerConfig(reread_turns=0.0, learn_recent=3, reread_agg="max"))
+    s = ctl.session("s")
+    ctl.on_prompt("s", "main", 10_000.0, 0.0)
+    p = ctl.params(s)
+    for cost in (4000.0, 9000.0, 1000.0):
+        ctl.note_reread("s", 1, cost)
+    assert ctl.reread_term(s, p) == pytest.approx(9000.0)
+
+
+def test_natural_rate_is_subtracted_with_the_window_call_count():
+    ctl = LimitController(ControllerConfig(reread_natural_rate=0.25))
+    s = ctl.session("s")
+    ctl.note_reread("s", 6, 600.0, window_turns=8)             # 6 - 0.25 * 8 = 4, cost scaled 4/6
+    ctl.note_reread("s", 1, 100.0, window_turns=8)             # floored at 0
+    ctl.note_reread("s", 6, 600.0)                             # no call count: unchanged
+    assert s.rr_turn_obs == [4.0, 0.0, 6.0]
+    assert s.rr_cost_obs == [pytest.approx(400.0), 0.0, 600.0]
+    off = LimitController(ControllerConfig())
+    off.note_reread("s", 6, 600.0, window_turns=8)             # rate 0 (default): unchanged
+    assert off.session("s").rr_turn_obs == [6.0]
+
+
+def test_prior_rows_carry_the_calibrated_reread_fields():
+    c = config_from_spec({"prior": "codex-inkling-fcs-broad"})
+    assert (c.reread_rule, c.reread_scan) == ("broad", "all")
+    assert (c.reread_turns, c.reread_turn_out, c.reread_natural_rate) == (10.36, 377.0, 0.0)
+    c = config_from_spec({"prior": "codex-inkling-fcs", "reread_rule": "broad"})   # explicit fields win
+    assert (c.reread_rule, c.reread_scan, c.reread_turns) == ("broad", "all", 3.78)
+    c = config_from_spec({"prior": "codex-inkling-deepswe"})                       # older row: defaults
+    assert (c.reread_rule, c.reread_scan, c.reread_turn_out) == ("file", "first", 300.0)
+
+
+def test_decision_logs_the_assumed_reread_count():
+    ctl = LimitController(ControllerConfig(reread_turns=3.0, learn_recent=3))
+    d = ctl.on_prompt("s", "main", 10_000.0, 0.0)
+    assert (d.reread_turns, d.reread_obs) == (3.0, 0)
+    off = LimitController(ControllerConfig(mode="off"))
+    d = off.on_prompt("s", "main", 10_000.0, 0.0)
+    assert (d.reread_turns, d.reread_obs) == (None, None)

@@ -1,21 +1,29 @@
 #!/usr/bin/env python3
 """Calibrate the re-read term R of the compaction cost from finished Codex runs (rollouts only, no model calls).
 
-    python3 calib_reread.py [--prices ROW] [--virtual K] [--write-prior NAME] <job> [<job> ...]
+    python analysis/calib_reread.py [--prices ROW] [--virtual K] [--rule file|broad] [--natural RATE]
+                                    [--jobs-dir DIR] [--write-prior NAME] <job> [<job> ...]
+
+Run from the repository root.  Rollouts are read from <jobs-dir>/<job>/*__*/**/sessions/**/*.jsonl and the
+proxy logs from <jobs-dir>/logs/<job>.proxy.jsonl (--jobs-dir default: jobs); configs/ is the repository's.
 
 For every window that follows a compaction it counts the model calls that go back to material of an
 earlier window, three ways:
   first   the runtime rule as shipped: only the first command of a script is tested (optlimit/reread.py, scan "first")
   all     every command of a script is tested (scan "all", the fixed runtime rule)
+  broad   scan "all" with rule "broad" (optlimit/reread.py: + continuation reads and git status/diff before
+          the window's first edit; /tmp writes are not edits)
   seen    content rule, no command parsing: a non-edit call whose output is >= 50% lines already shown in an
           earlier window (upper bound: also counts re-running the same test)
 --virtual K replays sessions WITHOUT compaction (native arm) with a window boundary every K calls, which gives
 the natural rate of such calls: what the agent repeats anyway.  The compaction-caused part is flagged - natural.
 --write-prior NAME stores the result as configs/priors.json row NAME (copy of codex-hub plus the measured
-Lp / g / summary_out / reread_* fields) so a run can load it with "prior": NAME.
+Lp / g / summary_out / reread_* fields) so a run can load it with "prior": NAME.  --rule broad puts the broad
+count (and reread_rule "broad") into the row instead of the scan-all count.
 """
 import argparse, collections, glob, hashlib, json, os, re, statistics as S, sys
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, ROOT)
 from optlimit.reread import RereadTracker, classify_call, command_text, READ_CMD, EDIT_TXT
 
 HDR = re.compile(r"^(Chunk ID|Wall time|Process exited|Original token count|Output:)")
@@ -66,9 +74,9 @@ def analyse(path, alpha, beta, virtual=0):
             if n and n % virtual == 0: rs2.append(("compacted", [], None))
             rs2.append(r); n += 1
         rs = rs2
-    trk = {"first": RereadTracker(), "all": RereadTracker()}
+    trk = {"first": RereadTracker(), "all": RereadTracker(), "broad": RereadTracker(scan="all", rule="broad")}
     seen_w, win, rows, cur = {}, 0, [], None
-    def new_row(): return {"K": 0, "first": 0, "all": 0, "seen": 0, "cost_all": 0.0, "out_all": 0, "pos_all": [], "first_edit": None}
+    def new_row(): return {"K": 0, "first": 0, "all": 0, "broad": 0, "seen": 0, "cost_all": 0.0, "out_all": 0, "pos_all": [], "first_edit": None}
     cur = new_row()
     for kind, calls, u in rs:
         if kind == "compacted":
@@ -76,13 +84,14 @@ def analyse(path, alpha, beta, virtual=0):
             for t in trk.values(): t.start_window()
             continue
         cur["K"] += 1
-        hit = {"first": False, "all": False}
+        hit = {"first": False, "all": False, "broad": False}
         is_edit = False
         lines = []
         for name, args, output in calls:
             r, e, _ = classify_call(name, args)
             is_edit |= e
             hit["first"] |= trk["first"].observe(None, name, args, output)
+            hit["broad"] |= trk["broad"].observe(None, name, args, output)
             # scan "all": feed the tracker a call that reads anywhere in the script as a read
             if read_any(name, args) and not r:
                 hit["all"] |= trk["all"].observe(None, "read", args, output)
@@ -104,24 +113,26 @@ def analyse(path, alpha, beta, virtual=0):
 def main():
     ap = argparse.ArgumentParser(); ap.add_argument("jobs", nargs="+"); ap.add_argument("--prices", default="inkling-2-mini-deepinfra")
     ap.add_argument("--virtual", type=int, default=0); ap.add_argument("--write-prior"); ap.add_argument("--base-prior", default="codex-hub")
+    ap.add_argument("--rule", choices=["file", "broad"], default="file", help="re-read rule whose count goes into the prior (optlimit/reread.py)")
+    ap.add_argument("--jobs-dir", default="jobs", help="directory that holds <job>/ and logs/<job>.proxy.jsonl")
     ap.add_argument("--natural", type=float, default=0.0, help="natural flagged calls per window turn (from a --virtual run), subtracted before writing the prior")
     a = ap.parse_args()
-    pr = json.load(open("configs/prices.json"))["models"][a.prices]
+    pr = json.load(open(os.path.join(ROOT, "configs/prices.json")))["models"][a.prices]
     alpha, beta = pr["write"] / pr["read"], pr["output"] / pr["read"]
     wins, per_task = [], []
     for job in a.jobs:
-        for t in sorted(glob.glob(f"jobs/{job}/*__*")):
+        for t in sorted(glob.glob(os.path.join(a.jobs_dir, job, "*__*"))):
             fs = glob.glob(t + "/**/sessions/**/*.jsonl", recursive=True)
             if not fs: continue
             w, k0 = analyse(max(fs, key=os.path.getsize), alpha, beta, a.virtual)
             if not w: continue
             wins += w
-            per_task.append((os.path.basename(t).split("__")[0], len(w), S.mean(x["K"] for x in w), S.mean(x["first"] for x in w), S.mean(x["all"] for x in w), S.mean(x["seen"] for x in w)))
+            per_task.append((os.path.basename(t).split("__")[0], len(w), S.mean(x["K"] for x in w), S.mean(x["first"] for x in w), S.mean(x["all"] for x in w), S.mean(x["seen"] for x in w), S.mean(x["broad"] for x in w)))
     if not wins: print("no windows after a compaction"); return
     # real usage of the calls the runtime flagged, and the measured hand-off terms, from the proxy logs
     px = collections.Counter(); lp, so, g = [], [], []
     for job in a.jobs:
-        f = f"jobs/logs/{job}.proxy.jsonl"
+        f = os.path.join(a.jobs_dir, "logs", f"{job}.proxy.jsonl")
         if not os.path.exists(f): continue
         prev = {}
         for l in open(f):
@@ -143,10 +154,10 @@ def main():
     rr_out = px["rr_out"] / px["rr"] if px["rr"] else 0.0
     m = lambda k: S.mean(x[k] for x in wins)
     K = m("K"); n_all = sum(x["all"] for x in wins)
-    print(f"{'task':36s} {'win':>4s} {'K':>6s} {'first':>6s} {'all':>6s} {'seen':>6s}")
-    for r in per_task: print(f"{r[0][:36]:36s} {r[1]:4d} {r[2]:6.1f} {r[3]:6.2f} {r[4]:6.2f} {r[5]:6.2f}")
+    print(f"{'task':36s} {'win':>4s} {'K':>6s} {'first':>6s} {'all':>6s} {'seen':>6s} {'broad':>6s}")
+    for r in per_task: print(f"{r[0][:36]:36s} {r[1]:4d} {r[2]:6.1f} {r[3]:6.2f} {r[4]:6.2f} {r[5]:6.2f} {r[6]:6.2f}")
     print(f"\nwindows {len(wins)}  turns/window K {K:.1f}  ({'virtual every %d calls' % a.virtual if a.virtual else 'real compactions'})")
-    print(f"calls per window going back to earlier material:  first {m('first'):.2f}   all {m('all'):.2f}   seen {m('seen'):.2f}")
+    print(f"calls per window going back to earlier material:  first {m('first'):.2f}   all {m('all'):.2f}   seen {m('seen'):.2f}   broad {m('broad'):.2f}")
     print(f"  per window turn:                                 first {m('first')/K:.3f}  all {m('all')/K:.3f}  seen {m('seen')/K:.3f}")
     if n_all:
         pos = [p for x in wins for p in x["pos_all"]]
@@ -160,15 +171,16 @@ def main():
     fe = [x["first_edit"] for x in wins if x["first_edit"]]
     if fe: print(f"first edit of a window at turn {S.median(fe):.0f} (median), windows without an edit {100*(1-len(fe)/len(wins)):.0f}%")
     if a.write_prior:
-        net = max(m("all") - a.natural * K, 0.0)
-        p = json.load(open("configs/priors.json")); row = dict(p["harness"][a.base_prior])
+        net = max(m(a.rule if a.rule == "broad" else "all") - a.natural * K, 0.0)
+        priors = os.path.join(ROOT, "configs/priors.json"); p = json.load(open(priors)); row = dict(p["harness"][a.base_prior])
         row.update(source=f"calib_reread.py over {' '.join(a.jobs)} ({len(wins)} windows after a compaction, prices {a.prices})",
                    reread_turns=round(net, 2), reread_turn_out=round(rr_out),
-                   reread_scan="all", reread_natural_rate=a.natural,
+                   reread_scan="all", reread_natural_rate=a.natural, **({"reread_rule": "broad"} if a.rule == "broad" else {}),
                    **({"Lp": round(S.median(lp)), "summary_out": round(S.median(so)), "g": round(S.mean(g)), "gamma": round(gamma, 2)} if lp and so and g and gamma and not a.virtual else {}),
-                   _detail=f"re-read calls per compaction: scan all {m('all'):.2f} (first-command rule {m('first'):.2f}, content rule {m('seen'):.2f}) at K {K:.1f} turns/window; "
+                   _detail=f"re-read calls per compaction ({a.rule} rule): broad {m('broad'):.2f}, scan all {m('all'):.2f} (first-command rule {m('first'):.2f}, content rule {m('seen'):.2f}) at K {K:.1f} turns/window; "
                            f"natural rate {a.natural:.3f}/turn subtracted -> {net:.2f}. Lp / summary_out / g / gamma measured in the same runs; other fields copied from {a.base_prior}.")
         p["harness"][a.write_prior] = row
-        json.dump(p, open("configs/priors.json", "w"), indent=1, ensure_ascii=False)
+        json.dump(p, open(priors, "w"), indent=1, ensure_ascii=False)
         print(f"wrote configs/priors.json row {a.write_prior}: reread_turns {row['reread_turns']} reread_turn_out {row['reread_turn_out']}")
-main()
+if __name__ == "__main__":
+    main()

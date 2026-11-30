@@ -118,6 +118,29 @@ class ControllerConfig:
     # 1/4 of the weight.  N > 0: only until N windows have been observed; from then on R is the plain mean
     # of the last `learn_recent` observed windows.
     reread_prior_windows: int = 0
+    # Calibration of the re-read term (analysis/calib_reread.py writes these into a configs/priors.json row;
+    # a spec that names the row with "prior" loads them, explicit spec fields win).  All default to the old behaviour.
+    # reread_scan: what the runtime tracker tests in a tool call, "first" command of a script or "all".
+    # reread_natural_rate: flagged calls per window turn that also occur WITHOUT a compaction (replay of
+    #   native runs with virtual windows); a window of K turns that flagged n calls is charged
+    #   max(n - rate * K, 0), cost scaled by the same factor, so C holds only what the compaction caused.
+    # reread_prior_weight: weight of the prior in windows (1 = one window, as before; 0 = drop the prior
+    #   once the session has an observation of its own).  reread_prior_windows > 0 sets it to 0 from
+    #   the N-th observed window on.
+    reread_scan: str = "first"
+    reread_natural_rate: float = 0.0
+    reread_prior_weight: float = 1.0
+    # reread_recent: windows in the re-read mean (R and its count).  0 (default): learn_recent, as before;
+    #   1 = only the last observed window.  Lp / summary_out / gamma / re-fetch premium keep using learn_recent.
+    reread_recent: int = 0
+    # reread_agg: how the recent windows are combined.  "mean" (default): weighted mean with the prior,
+    #   as before.  "max": the largest of the last reread_recent windows, and of the prior too when
+    #   its weight is > 0 (a floor) -- errs high on purpose.
+    reread_agg: str = "mean"
+    # reread_rule: which calls the runtime tracker counts (optlimit/reread.py).  "file" (default): reads
+    #   of a file last seen in an earlier window, as before.  "broad": also further reads of such a file
+    #   and path-less git status/diff before the window's first edit; /tmp writes are not edits.
+    reread_rule: str = "file"
     # "Productive-turn Charge" (default off): minimise the cost per productive turn, i.e. per turn that
     # is not a re-read.  A task needs a number of productive turns; a window of K turns delivers K - r of
     # them, so the total cost is proportional to W(K) / (K - r), not W(K) / K.  That optimum is the same
@@ -181,6 +204,12 @@ class ControllerConfig:
         if self.reread_cost is not None:          # old spelling wins only when given explicitly
             self.reread_charge = bool(self.reread_cost)
             self.reread_cost = None
+        if self.reread_rule not in ("file", "broad"):
+            raise ValueError(f"optlimit: reread_rule must be 'file' or 'broad', not {self.reread_rule!r}")
+        if self.reread_scan not in ("first", "all"):
+            raise ValueError(f"optlimit: reread_scan must be 'first' or 'all', not {self.reread_scan!r}")
+        if self.reread_agg not in ("mean", "max"):
+            raise ValueError(f"optlimit: reread_agg must be 'mean' or 'max', not {self.reread_agg!r}")
 
 
 @dataclass
@@ -202,6 +231,8 @@ class Decision:
     rr_growth: float | None = None # balance mode: prompt growth of re-read calls in this window
     C: float | None = None         # balance mode: cost of one compaction (read units)
     reread: float | None = None    # the re-read term R inside C (read units); None when off
+    reread_turns: float | None = None  # re-read calls per compaction behind R: mean of prior and the session's windows
+    reread_obs: int | None = None      # windows of this session that R currently averages over
 
     def as_dict(self) -> dict:
         return asdict(self)
@@ -272,11 +303,42 @@ class LimitController:
         s._summ_cached += float(cached)
         s._summ_out += float(completion)
 
-    def note_reread(self, key: str, turns: float, cost: float) -> None:
-        """Re-read calls of a window that followed a compaction, and their cost in read units."""
+    def note_reread(self, key: str, turns: float, cost: float, window_turns: float | None = None) -> None:
+        """Re-read calls of a window that followed a compaction, and their cost in read units.
+
+        With `reread_natural_rate` > 0 and the window's model-call count given, the calls the agent
+        would have repeated anyway (rate * window_turns) are taken out, the cost in proportion."""
         s = self.session(key)
-        s.rr_turn_obs.append(float(turns))
-        s.rr_cost_obs.append(float(cost))
+        turns, cost = float(turns), float(cost)
+        nat = self.cfg.reread_natural_rate
+        if nat > 0 and window_turns and turns > 0:
+            net = max(turns - nat * float(window_turns), 0.0)
+            cost *= net / turns
+            turns = net
+        s.rr_turn_obs.append(turns)
+        s.rr_cost_obs.append(cost)
+
+    def _reread_recent(self, obs: list[float]) -> list[float]:
+        n = int(self.cfg.reread_recent or self.cfg.learn_recent or 0)
+        return obs[-n:] if n > 0 else obs
+
+    def _reread_agg(self, s: SessionState, prior: float, obs: list[float]) -> float:
+        """Prior and the session's recent windows combined (reread_agg, reread_prior_weight, reread_prior_windows)."""
+        c = self.cfg
+        if not obs:
+            return max(prior, 0.0)
+        # re-reads per window vary a lot (0 .. 10+), so by default the prior keeps the weight of one window
+        w = 0.0 if self._reread_prior_dropped(s) else float(c.reread_prior_weight)
+        if c.reread_agg == "max":
+            return max(list(obs) + ([prior] if w > 0 else []) + [0.0])
+        if w <= 0:
+            return max(sum(obs) / len(obs), 0.0)
+        return max((w * prior + sum(obs)) / (w + len(obs)), 0.0)
+
+    def reread_turns_hat(self, s: SessionState) -> tuple[float, int]:
+        """(re-read calls per compaction currently assumed, number of own windows in the mean)."""
+        tobs = self._reread_recent(s.rr_turn_obs)
+        return self._reread_agg(s, self.cfg.reread_turns, tobs), len(tobs)
 
     def note_carry(self, key: str, tokens: float) -> None:
         """Whole-file Carry-over: size of the files carried into the window that is starting (tokens).
@@ -300,22 +362,13 @@ class LimitController:
         if not c.reread_charge or c.mode in ("off", "fixed"):
             return 0.0
         if c.reread_productive:
-            n = int(c.learn_recent or 0)
-            tobs = s.rr_turn_obs[-n:] if n > 0 else s.rr_turn_obs
-            if self._reread_prior_dropped(s):
-                r = max(sum(tobs) / len(tobs), 0.0)
-            else:
-                r = max((c.reread_turns + sum(tobs)) / (1 + len(tobs)), 0.0)
+            r, _ = self.reread_turns_hat(s)
             E = self.refetch_premium(s)
             return E + self.productive_charge(replace(p, summary_fixed=p.summary_fixed + E) if E > 0 else p, r)
         L = best_threshold(p)
         per_turn = (f(L, p) if L is not None and math.isfinite(f(L, p)) else p.L0 + p.Lp) + c.beta * c.reread_turn_out
         prior = c.reread_turns * per_turn
-        obs = s.rr_cost_obs[-int(c.learn_recent):] if c.learn_recent and c.learn_recent > 0 else s.rr_cost_obs
-        if self._reread_prior_dropped(s):
-            return max(sum(obs) / len(obs), 0.0)
-        # re-reads per window vary a lot (0 .. 10+), so the prior keeps the weight of one window
-        return max((prior + sum(obs)) / (1 + len(obs)), 0.0)
+        return self._reread_agg(s, prior, self._reread_recent(s.rr_cost_obs))
 
     def _reread_prior_dropped(self, s: SessionState) -> bool:
         n = int(self.cfg.reread_prior_windows or 0)
@@ -569,6 +622,8 @@ class LimitController:
                      turn_idx=s.turn_idx, window_start=window_start, reason=reason,
                      alpha=c.alpha, beta=c.beta, gamma=self.gamma(s), Lp=self.Lp(s), summary_out=self.summary_out(s),
                      rent=rent, C=C, reread=self.reread_value(s),
+                     reread_turns=(self.reread_turns_hat(s)[0] if c.reread_charge and c.mode not in ("off", "fixed") else None),
+                     reread_obs=(self.reread_turns_hat(s)[1] if c.reread_charge and c.mode not in ("off", "fixed") else None),
                      rr_growth=s.rr_growth if c.mode == "balance" else None)
         s.last_decision = d
         s.prompts.append(prompt); s.kinds.append(kind); s.limits.append(limit)
@@ -620,8 +675,13 @@ def config_from_spec(spec: dict | None, config_dir=None) -> ControllerConfig:
                     summary_out=p.get("summary_out"))
         if p.get("L0") is not None:
             base.update(L0_mode="fixed", L0_fixed=float(p["L0"]))
-        if p.get("reread_turns") is not None:   # calibrated rows (optlimit/calibrate.py)
-            base.update(reread_turns=float(p["reread_turns"]))
+        # calibrated re-read fields of the row (optlimit/calibrate.py, analysis/calib_reread.py); absent in older rows
+        for k in ("reread_turns", "reread_turn_out", "reread_natural_rate", "reread_prior_weight"):
+            if p.get(k) is not None:
+                base[k] = float(p[k])
+        for k in ("reread_scan", "reread_rule"):
+            if p.get(k):
+                base[k] = str(p[k])
     if prices:
         pr = load_prices(prices, config_dir)
         base.update(alpha=pr.alpha, beta=pr.beta)

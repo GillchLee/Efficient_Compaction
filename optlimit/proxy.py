@@ -261,7 +261,7 @@ def create_app(cfg: ProxyConfig) -> Starlette:
                 # tool calls new in this request were issued by the previous main response
                 tr = trackers.get(key)
                 if tr is None:
-                    tr = trackers[key] = RereadTracker()
+                    tr = trackers[key] = RereadTracker(scan=cfg.controller.reread_scan, rule=cfg.controller.reread_rule)
                 try:
                     n_new = 0
                     for ev in dialect.tool_events(body):
@@ -278,7 +278,7 @@ def create_app(cfg: ProxyConfig) -> Starlette:
                         w, turns, cost = tr.start_window()
                         pre_started[key] = True
                         if w >= 1:
-                            ctl.note_reread(key, turns, cost)
+                            ctl.note_reread(key, turns, cost, tr.last_calls)
                         meta["reread_window"] = {"window": w, "turns": turns, "cost": round(cost)}
                         if w >= 1:
                             meta["phase_window"] = dict(tr.last_phase)
@@ -393,7 +393,7 @@ def create_app(cfg: ProxyConfig) -> Starlette:
                     if tr is not None:
                         w, turns, cost = tr.start_window()
                         if w >= 1:
-                            ctl.note_reread(key, turns, cost)
+                            ctl.note_reread(key, turns, cost, tr.last_calls)
                         carry[key] = ""
                         ctl.note_carry(key, 0.0)
                 state["signal"] = signal_for(d, int(u["prompt"]), key if kind == "main" else None)
