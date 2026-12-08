@@ -261,7 +261,8 @@ def create_app(cfg: ProxyConfig) -> Starlette:
                 # tool calls new in this request were issued by the previous main response
                 tr = trackers.get(key)
                 if tr is None:
-                    tr = trackers[key] = RereadTracker(scan=cfg.controller.reread_scan, rule=cfg.controller.reread_rule)
+                    tr = trackers[key] = RereadTracker(scan=cfg.controller.reread_scan, rule=cfg.controller.reread_rule,
+                                                       natural_segment=int(cfg.controller.reread_natural_segment or 0))
                 try:
                     n_new = 0
                     for ev in dialect.tool_events(body):
@@ -279,7 +280,11 @@ def create_app(cfg: ProxyConfig) -> Starlette:
                         pre_started[key] = True
                         if w >= 1:
                             ctl.note_reread(key, turns, cost, tr.last_calls)
-                        meta["reread_window"] = {"window": w, "turns": turns, "cost": round(cost)}
+                        elif tr.natural_segment > 0:
+                            ctl.note_natural(key, tr.nat_flagged, tr.nat_turns)
+                        meta["reread_window"] = {"window": w, "turns": turns, "cost": round(cost), "calls": tr.last_calls}
+                        if w == 0 and tr.natural_segment > 0:
+                            meta["reread_window"].update(nat_flagged=tr.nat_flagged, nat_turns=tr.nat_turns)
                         if w >= 1:
                             meta["phase_window"] = dict(tr.last_phase)
                         cc = cfg.controller
@@ -304,6 +309,13 @@ def create_app(cfg: ProxyConfig) -> Starlette:
                             # behind the carried files: the instruction is the last thing before the work resumes
                             carry[key] = "\n\n".join(x for x in (carry[key], reorient_text) if x)
                             meta["reorient"] = cc.reorient
+                    if kind == "main" and cfg.controller.reread_natural_live and tr.window == 0 and tr.natural_segment > 0:
+                        # natural flags of window 0 so far, known before this turn's decision
+                        ctl.note_natural_live(key, tr.nat_flagged, tr.nat_turns)
+                    if kind == "main" and cfg.controller.reread_live and tr.window >= 1:
+                        # running count of the window in progress, known before this turn's decision
+                        ctl.note_reread_live(key, tr.reread_turns, tr.reread_cost, tr.calls)
+                        meta["reread_live"] = {"window": tr.window, "turns": tr.reread_turns, "cost": round(tr.reread_cost)}
                     if carry.get(key) and dialect.inject_carry(body, carry[key]):
                         changed = True
                         meta["carry_injected"] = True
@@ -394,6 +406,8 @@ def create_app(cfg: ProxyConfig) -> Starlette:
                         w, turns, cost = tr.start_window()
                         if w >= 1:
                             ctl.note_reread(key, turns, cost, tr.last_calls)
+                        elif tr.natural_segment > 0:
+                            ctl.note_natural(key, tr.nat_flagged, tr.nat_turns)
                         carry[key] = ""
                         ctl.note_carry(key, 0.0)
                 state["signal"] = signal_for(d, int(u["prompt"]), key if kind == "main" else None)

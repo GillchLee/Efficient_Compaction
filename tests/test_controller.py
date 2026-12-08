@@ -311,8 +311,10 @@ def test_prior_rows_carry_the_calibrated_reread_fields():
     assert (c.reread_turns, c.reread_turn_out, c.reread_natural_rate) == (10.36, 377.0, 0.0)
     c = config_from_spec({"prior": "codex-inkling-fcs", "reread_rule": "broad"})   # explicit fields win
     assert (c.reread_rule, c.reread_scan, c.reread_turns) == ("broad", "all", 3.78)
-    c = config_from_spec({"prior": "codex-inkling-deepswe"})                       # older row: defaults
-    assert (c.reread_rule, c.reread_scan, c.reread_turn_out) == ("file", "first", 300.0)
+    c = config_from_spec({"prior": "codex-inkling-deepswe"})                       # file rule, calibrated scan
+    assert (c.reread_rule, c.reread_scan, c.reread_turn_out) == ("file", "all", 346.0)
+    c = config_from_spec({"prior": "codex-inkling-deepswe-broad"})
+    assert (c.reread_rule, c.reread_scan, c.reread_turns) == ("broad", "all", 18.67)
 
 
 def test_decision_logs_the_assumed_reread_count():

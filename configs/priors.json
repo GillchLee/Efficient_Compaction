@@ -167,7 +167,10 @@
    "gamma": 4.62,
    "summary_out": 6309,
    "_detail": "re-read calls per compaction: scan all 6.97 (first-command rule 6.77, content rule 15.38) at K 28.1 turns/window; natural rate 0.000/turn subtracted -> 6.97. Lp / summary_out / g / gamma measured in the same runs; other fields copied from codex-hub.",
-   "reread_turns": 6.97
+   "reread_turns": 6.97,
+   "reread_turn_out": 346,
+   "reread_scan": "all",
+   "reread_natural_rate": 0.0
   },
   "codex-inkling-fcs": {
    "source": "calib_reread.py over qf_fc_cal40 (36 windows after a compaction, prices inkling-2-mini-deepinfra)",
@@ -194,6 +197,21 @@
    "_detail": "re-read calls per compaction (broad rule): broad 10.36, scan all 3.78 (first-command rule 3.47, content rule 7.28) at K 16.2 turns/window; natural rate 0.000/turn subtracted -> 10.36. Lp / summary_out / g / gamma measured in the same runs; other fields copied from codex-hub.",
    "reread_turns": 10.36,
    "reread_turn_out": 377,
+   "reread_scan": "all",
+   "reread_natural_rate": 0.0,
+   "reread_rule": "broad"
+  },
+  "codex-inkling-deepswe-broad": {
+   "source": "calib_reread.py over qf_ipds1 qf_ipds2 qf_ipds3 (135 windows after a compaction, prices inkling-2-mini-deepinfra)",
+   "Lp": 4837,
+   "L0": 11800,
+   "g": 1489,
+   "m": 1,
+   "gamma": 4.62,
+   "summary_out": 6309,
+   "_detail": "re-read calls per compaction (broad rule): broad 18.67, scan all 6.97 (first-command rule 6.77, content rule 15.38) at K 28.1 turns/window; natural rate 0.000/turn subtracted -> 18.67. Lp / summary_out / g / gamma measured in the same runs; other fields copied from codex-hub.",
+   "reread_turns": 18.67,
+   "reread_turn_out": 346,
    "reread_scan": "all",
    "reread_natural_rate": 0.0,
    "reread_rule": "broad"

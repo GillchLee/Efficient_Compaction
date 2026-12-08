@@ -154,6 +154,14 @@ class RereadTracker:
     _turn_cmds: int = 0
     _turn_files: set = field(default_factory=set)
     _turns_now: int = 0
+    # natural re-read rate (ControllerConfig.reread_natural_segment, default 0 = off): before the first
+    # compaction nothing is dropped, yet the agent reads files again.  A shadow tracker cuts window 0 into
+    # virtual windows of `natural_segment` model calls; the calls it flags after the first virtual window
+    # are what this rule counts WITHOUT a compaction (nat_flagged of nat_turns calls).
+    natural_segment: int = 0
+    nat_flagged: int = 0
+    nat_turns: int = 0
+    _shadow: "RereadTracker | None" = None
 
     # ------------------------------------------------------------ paths
     def canon(self, p: str) -> str:
@@ -178,6 +186,10 @@ class RereadTracker:
         self.seq += 1
         for d in WORKDIR.findall(text or ""):
             self.workdirs[d] = self.workdirs.get(d, 0) + 1
+        if self.natural_segment > 0 and self.window == 0:
+            if self._shadow is None:
+                self._shadow = RereadTracker(scan=self.scan, rule=self.rule)
+            self._shadow.observe(None, name, text, None)
         is_read, is_edit, paths = classify_call(name, text, self.scan, self.rule)
         files = [self.canon(p) for p in paths]
         if is_edit:
@@ -229,6 +241,16 @@ class RereadTracker:
                 self.phase_calls += self._turn_calls
                 self.phase_cost += float(cost)
         self._turn_calls, self._turn_cmds, self._turn_files = 0, 0, set()
+        if self.natural_segment > 0 and self.window == 0:
+            if self._shadow is None:
+                self._shadow = RereadTracker(scan=self.scan, rule=self.rule)
+            sh = self._shadow
+            nat = sh.close_turn()
+            if sh.window >= 1:
+                self.nat_turns += 1
+                self.nat_flagged += int(nat)
+            if sh.calls >= self.natural_segment:
+                sh.start_window()
         if hit:
             self.reread_turns += 1
             self.reread_cost += float(cost)
@@ -273,6 +295,7 @@ class RereadTracker:
         self.whole = set()
         self._pending_turn = False
         self._edit_seen_now = False
+        self._shadow = None                               # the natural rate is measured in window 0 only
         return done
 
     # ------------------------------------------------------------ File Carry-over (optlimit/carry.py)

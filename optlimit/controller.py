@@ -86,6 +86,13 @@ class ControllerConfig:
     g_prior_weight: float = 5.0
     g_mode: str = "mean"
     g_clip: float | None = 10.0
+    # g_first_scale (default 1 = as before): prompt increments of the first window (before the session's first
+    #   compaction) enter the g estimate multiplied by this factor; 0 leaves them out, so g stays at g_prior until
+    #   a window that follows a compaction has been observed.  The formula models the windows AFTER a compaction;
+    #   the first window is exploration and grows faster (Inkling 2 Mini + Codex 2026-12: 1.3-1.5x on DeepSWE,
+    #   1.1-1.8x on Frontier-CS, per-task correlation with the later growth only +0.55), which pushed L* up.
+    #   Use with g_prior = growth per turn of post-compaction windows.
+    g_first_scale: float = 1.0
     # L0
     L0_mode: str = "first_prompt"  # first_prompt | fixed | cached_after_compaction
     L0_fixed: float | None = None
@@ -137,6 +144,11 @@ class ControllerConfig:
     #   as before.  "max": the largest of the last reread_recent windows, and of the prior too when
     #   its weight is > 0 (a floor) -- errs high on purpose.
     reread_agg: str = "mean"
+    # reread_live (default off): the window in progress counts as the most recent window with the re-read
+    #   calls it has shown so far (note_reread_live), instead of entering R only after it has ended.
+    #   Re-reads cluster right after a compaction, so the count is nearly final when the prompt nears L*;
+    #   without it the decision that ends window k only knows the windows up to k - 1.
+    reread_live: bool = False
     # reread_rule: which calls the runtime tracker counts (optlimit/reread.py).  "file" (default): reads
     #   of a file last seen in an earlier window, as before.  "broad": also further reads of such a file
     #   and path-less git status/diff before the window's first edit; /tmp writes are not edits.
@@ -156,6 +168,54 @@ class ControllerConfig:
     # one).  Matters when re-reads are batched into one or two calls (optlimit/reorient.py): r falls
     # but W stays, and r alone would then understate the compaction.  docs/parallel_reorientation.md 3.1(a).
     reread_premium: bool = False
+    # Re-read turns measured inside the run (all default off; 2026-12-03).  A window of K calls that follows a
+    # compaction holds r calls the compaction caused (all flagged) and K - r ordinary calls, flagged at the
+    # natural rate rho:  n = r + rho * (K - r)  ->  r = (n - rho * K) / (1 - rho).
+    # reread_natural_segment > 0: rho is measured, not configured -- the tracker cuts window 0 (nothing dropped
+    #   yet) into virtual windows of this many calls and reports what it flags there (note_natural); pooled over
+    #   the controller's sessions, reread_natural_rate is the prior with weight reread_natural_weight calls.
+    # reread_mix: net count = (n - rho * K) / (1 - rho) instead of n - rho * K.
+    # reread_pool: the re-read turn count is one number for all sessions of this controller -- the mean net
+    #   count over every finished window, the prior `reread_turns` weighing reread_prior_weight windows.  A
+    #   session has too few compactions to learn it alone.  Meant for reread_productive (only the count is used).
+    # reread_pool_file: JSON file that keeps the pooled sums, shared by controllers / runs of the same workload.
+    reread_natural_segment: int = 0
+    reread_natural_weight: float = 50.0
+    reread_mix: bool = False
+    reread_pool: bool = False
+    reread_pool_file: str | None = None
+    # reread_pool_weight (with reread_pool; 0 = default, the pooled number alone): > 0 mixes in the session's own
+    #   windows -- the last reread_recent / learn_recent of them, the one in progress too with reread_live, so a
+    #   window counts at the decision that ends it -- as  (weight * pooled + sum of own net counts) / (weight + n).
+    #   The pooled number is then the prior of every session and stands for `reread_pool_weight` windows.
+    reread_pool_weight: float = 0.0
+    # reread_spread_margin (with reread_pool_weight > 0; 0 = default, off): the count of one session is uncertain and
+    #   the cost per productive turn W / (K - r) is convex in it, so the count used is  r + margin * var / (K - r).
+    #   var = what is still unknown about this session's count: with v the variance of the net count over the pooled
+    #   windows (noise of the natural flags taken out) and w = reread_pool_weight, the weight w says the windows of
+    #   one session vary w times as much as sessions do, so  var = v * w / ((w + 1) * (w + own windows)).
+    #   K = mean length of the pooled windows.  Nothing is added before the pool holds 4 windows.
+    reread_spread_margin: float = 0.0
+    # "Natural-rate prior" (default 0 = off; 2026-12-04; needs reread_natural_segment > 0): before a controller has
+    #   seen a window that followed a compaction it only has the prior `reread_turns`, one constant for every
+    #   workload.  Offline replay of 13 model x benchmark groups (analysis_psim/rho_r_all.py): the turns a compaction
+    #   causes are proportional to the natural flag rate rho of window 0, r ~ 41 * rho (intercept 0, Pearson 0.84;
+    #   leave-one-group-out error 3.0 turns vs 5.2 for the constant 8), and rho is known BEFORE the first compaction.
+    #   > 0: the prior is reread_turns_per_natural * rho instead of reread_turns (weight reread_prior_weight as before).
+    # reread_natural_live: rho also counts the window-0 calls of sessions that have not compacted yet
+    #   (note_natural_live), so the first compaction of a controller already uses its own window 0.
+    reread_turns_per_natural: float = 0.0
+    reread_natural_live: bool = False
+    # "Growth shrink" (default 0 = off; 2026-12-04): the session's own growth estimate g_hat decides K*, but on
+    #   some workloads it does not tell the growth of the next window (DeepSWE: Spearman 0.22, worse than one
+    #   constant) while on others it does (Frontier-CS: 0.61).  The controller learns which: pairs
+    #   (x = log g_hat at a compaction, y = log growth of the window that followed) pooled over its sessions give
+    #   target = mean_y + slope * (x - mean_x), slope clipped to [0, 1], and the growth used in L* is
+    #   exp(x + n / (g_shrink_weight + n) * (target - x)) with n pairs.  No pairs -> g_hat as before; sessions that
+    #   really differ (slope ~ 1, no bias) -> g_hat; sessions that do not -> one pooled growth.
+    #   Only L* uses it; the compaction trigger keeps looking one turn ahead with the session's own g_hat.
+    g_shrink_weight: float = 0.0
+    g_shrink_min_turns: int = 6       # windows shorter than this give no pair
     # "File Carry-over": token budget of the block of earlier read outputs the proxy / terminus-2
     # adapter puts behind the summary for frequently re-read files (0 = off; optlimit/carry.py)
     carry_files: int = 0
@@ -204,6 +264,14 @@ class ControllerConfig:
         if self.reread_cost is not None:          # old spelling wins only when given explicitly
             self.reread_charge = bool(self.reread_cost)
             self.reread_cost = None
+        if self.reread_natural_segment < 0 or self.reread_natural_weight < 0:
+            raise ValueError("optlimit: reread_natural_segment and reread_natural_weight must be >= 0")
+        if self.reread_pool_weight < 0 or self.reread_spread_margin < 0:
+            raise ValueError("optlimit: reread_pool_weight and reread_spread_margin must be >= 0")
+        if self.reread_turns_per_natural < 0 or self.g_shrink_weight < 0:
+            raise ValueError("optlimit: reread_turns_per_natural and g_shrink_weight must be >= 0")
+        if self.g_first_scale < 0:
+            raise ValueError(f"optlimit: g_first_scale must be >= 0, not {self.g_first_scale!r}")
         if self.reread_rule not in ("file", "broad"):
             raise ValueError(f"optlimit: reread_rule must be 'file' or 'broad', not {self.reread_rule!r}")
         if self.reread_scan not in ("first", "all"):
@@ -233,6 +301,7 @@ class Decision:
     reread: float | None = None    # the re-read term R inside C (read units); None when off
     reread_turns: float | None = None  # re-read calls per compaction behind R: mean of prior and the session's windows
     reread_obs: int | None = None      # windows of this session that R currently averages over
+    g_used: float | None = None        # growth inside L* when it is not g_hat (g_shrink_weight > 0)
 
     def as_dict(self) -> dict:
         return asdict(self)
@@ -262,6 +331,11 @@ class SessionState:
     rr_turn_obs: list[float] = field(default_factory=list)  # re-read model calls per finished window
     rr_cost_obs: list[float] = field(default_factory=list)  # their cost (read units)
     rr_w_obs: list[float] = field(default_factory=list)     # prompt growth their output caused, per finished window
+    rr_live: tuple | None = None  # (re-read calls, their cost) of the window in progress (reread_live)
+    rr_raw: list[tuple] = field(default_factory=list)  # (flagged calls, calls) per finished window, not netted
+    rr_live_raw: tuple | None = None  # the same for the window in progress (reread_live)
+    nat_live: tuple | None = None  # (natural flags, calls) of window 0 while it runs (reread_natural_live)
+    gs_x: float | None = None     # log g_hat at the compaction that opened the current window (g_shrink_weight)
     window_start_prompt: float | None = None
     carry_now: float = 0.0        # tokens (estimate) of the whole files carried in the current window
     window_turns: int = 0
@@ -282,11 +356,67 @@ class SessionState:
         }
 
 
+class RereadPool:
+    """Sums over sessions for the pooled re-read estimate: natural flags / calls of window 0 (nat_f, nat_t),
+    flagged calls / calls / count of the windows that followed a compaction (n, k, w).  With a path the sums
+    live in a JSON file (read-add-write under a lock), so several controllers of one workload share them."""
+    KEYS = ("nat_f", "nat_t", "n", "k", "w", "n2", "nk", "k2",    # n2, nk, k2: sums of n*n, n*k, k*k (spread)
+            "gn", "gx", "gy", "gxx", "gxy")                       # growth shrink: pairs and their sums
+
+    def __init__(self, path: str | None = None):
+        self.path = path or None
+        self.v = {k: 0.0 for k in self.KEYS}
+        self._mtime = None
+        if self.path:
+            self._load()
+
+    def _load(self) -> None:
+        import json, os
+        try:
+            mt = os.stat(self.path).st_mtime_ns
+            if mt == self._mtime:
+                return
+            with open(self.path) as fh:
+                d = json.load(fh)
+            self.v = {k: float(d.get(k) or 0.0) for k in self.KEYS}
+            self._mtime = mt
+        except (OSError, ValueError):
+            pass
+
+    def add(self, **delta: float) -> None:
+        if not self.path:
+            for k, x in delta.items():
+                self.v[k] += float(x)
+            return
+        import fcntl, json, os
+        os.makedirs(os.path.dirname(os.path.abspath(self.path)), exist_ok=True)
+        with open(self.path + ".lock", "w") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            self._mtime = None
+            self._load()
+            for k, x in delta.items():
+                self.v[k] += float(x)
+            tmp = f"{self.path}.{os.getpid()}.tmp"
+            with open(tmp, "w") as fh:
+                json.dump(self.v, fh)
+            os.replace(tmp, self.path)
+            try:
+                self._mtime = os.stat(self.path).st_mtime_ns
+            except OSError:
+                self._mtime = None
+
+    def get(self) -> dict:
+        if self.path:
+            self._load()
+        return self.v
+
+
 class LimitController:
     def __init__(self, cfg: ControllerConfig):
         self.cfg = cfg
         self.sessions: dict[str, SessionState] = {}
         self.price_updates: list[dict] = []
+        self.pool = RereadPool(cfg.reread_pool_file)
 
     # ------------------------------------------------------------ adaptivity
     def update_prices(self, alpha: float, beta: float | None = None, note: str = "") -> None:
@@ -309,14 +439,109 @@ class LimitController:
         With `reread_natural_rate` > 0 and the window's model-call count given, the calls the agent
         would have repeated anyway (rate * window_turns) are taken out, the cost in proportion."""
         s = self.session(key)
-        turns, cost = float(turns), float(cost)
-        nat = self.cfg.reread_natural_rate
-        if nat > 0 and window_turns and turns > 0:
-            net = max(turns - nat * float(window_turns), 0.0)
-            cost *= net / turns
-            turns = net
+        if self.cfg.reread_pool and window_turns:
+            n_, k_ = float(turns), float(window_turns)
+            self.pool.add(n=n_, k=k_, w=1.0, n2=n_ * n_, nk=n_ * k_, k2=k_ * k_)   # raw counts: rho may still move
+        if window_turns:
+            s.rr_raw.append((float(turns), float(window_turns)))
+        turns, cost = self._net_reread(turns, cost, window_turns)
         s.rr_turn_obs.append(turns)
         s.rr_cost_obs.append(cost)
+        s.rr_live = None      # the window is finished: its final count replaces the running one
+        s.rr_live_raw = None
+
+    def note_natural(self, key: str, flagged: float, turns: float) -> None:
+        """Calls of a session's window 0 that the tracker's virtual windows flagged (reread_natural_segment)."""
+        self.session(key).nat_live = None      # final count of the window: replaces the running one
+        if self.cfg.reread_natural_segment > 0 and turns > 0:
+            self.pool.add(nat_f=float(flagged), nat_t=float(turns))
+
+    def note_natural_live(self, key: str, flagged: float, turns: float) -> None:
+        """Running natural count of a session still in window 0 (used only with reread_natural_live)."""
+        if self.cfg.reread_natural_live and self.cfg.reread_natural_segment > 0:
+            self.session(key).nat_live = (float(flagged), float(turns))
+
+    def natural_rate(self) -> float:
+        """rho: flagged calls per call without a compaction (configured, or measured and pooled)."""
+        c = self.cfg
+        if c.reread_natural_segment <= 0:
+            return c.reread_natural_rate
+        v = self.pool.get()
+        nf, nt = v["nat_f"], v["nat_t"]
+        if c.reread_natural_live:
+            for s in self.sessions.values():
+                if s.nat_live is not None:
+                    nf += s.nat_live[0]
+                    nt += s.nat_live[1]
+        den = c.reread_natural_weight + nt
+        rho = (c.reread_natural_weight * c.reread_natural_rate + nf) / den if den > 0 else c.reread_natural_rate
+        return min(max(rho, 0.0), 0.8)
+
+    def prior_reread_turns(self) -> float:
+        """Prior of the re-read turns per compaction: `reread_turns`, or reread_turns_per_natural * rho."""
+        c = self.cfg
+        if c.reread_turns_per_natural > 0 and c.reread_natural_segment > 0:
+            return c.reread_turns_per_natural * self.natural_rate()
+        return c.reread_turns
+
+    def _net_reread(self, turns: float, cost: float, window_turns: float | None) -> tuple[float, float]:
+        turns, cost = float(turns), float(cost)
+        nat = self.natural_rate()
+        if nat > 0 and window_turns and turns > 0:
+            net = max(turns - nat * float(window_turns), 0.0)
+            if self.cfg.reread_mix:
+                net /= (1.0 - nat)
+            cost *= net / turns
+            turns = net
+        return turns, cost
+
+    def pooled_reread_turns(self) -> tuple[float, int]:
+        """(re-read turns per compaction over all sessions, windows behind it): reread_pool."""
+        c = self.cfg
+        v = self.pool.get()
+        rho = self.natural_rate()
+        net = v["n"] - rho * v["k"]
+        if c.reread_mix:
+            net /= (1.0 - rho)
+        den = c.reread_prior_weight + v["w"]
+        prior = self.prior_reread_turns()
+        r = (c.reread_prior_weight * prior + net) / den if den > 0 else prior
+        return max(r, 0.0), int(v["w"])
+
+    def reread_spread(self, r: float, own: int) -> float:
+        """var / (K - r): what the uncertainty about one session's re-read count adds to it (reread_spread_margin)."""
+        c = self.cfg
+        v = self.pool.get()
+        w = v["w"]
+        if w < 4 or c.reread_pool_weight <= 0:
+            return 0.0
+        rho = self.natural_rate()
+        d = (1.0 - rho) if c.reread_mix else 1.0
+        mean = (v["n"] - rho * v["k"]) / d / w
+        sq = (v["n2"] - 2.0 * rho * v["nk"] + rho * rho * v["k2"]) / (d * d)
+        kb = v["k"] / w
+        var = (sq - w * mean * mean) / (w - 1.0)
+        var -= rho * max(kb - max(mean, 0.0), 0.0) / d            # natural flags: binomial noise of one window
+        if var <= 0:
+            return 0.0
+        pw = c.reread_pool_weight
+        post = var * pw / ((pw + 1.0) * (pw + own))
+        return post / max(kb - r, float(c.min_window_turns), 1.0)
+
+    def note_reread_live(self, key: str, turns: float, cost: float, window_turns: float | None = None) -> None:
+        """Re-read calls so far of the window in progress (a window that followed a compaction).
+
+        Used only with `reread_live`: the running count is treated as the most recent window."""
+        if self.cfg.reread_live:
+            s = self.session(key)
+            s.rr_live = self._net_reread(turns, cost, window_turns)
+            s.rr_live_raw = (float(turns), float(window_turns)) if window_turns else None
+
+    def _rr_obs(self, s: SessionState) -> tuple[list[float], list[float]]:
+        """(re-read calls, costs) of the session's windows, the window in progress last when reread_live."""
+        if self.cfg.reread_live and s.rr_live is not None:
+            return s.rr_turn_obs + [s.rr_live[0]], s.rr_cost_obs + [s.rr_live[1]]
+        return s.rr_turn_obs, s.rr_cost_obs
 
     def _reread_recent(self, obs: list[float]) -> list[float]:
         n = int(self.cfg.reread_recent or self.cfg.learn_recent or 0)
@@ -337,8 +562,25 @@ class LimitController:
 
     def reread_turns_hat(self, s: SessionState) -> tuple[float, int]:
         """(re-read calls per compaction currently assumed, number of own windows in the mean)."""
-        tobs = self._reread_recent(s.rr_turn_obs)
-        return self._reread_agg(s, self.cfg.reread_turns, tobs), len(tobs)
+        c = self.cfg
+        if c.reread_pool:
+            r, nw = self.pooled_reread_turns()
+            if c.reread_pool_weight > 0:
+                own = s.rr_raw + ([s.rr_live_raw] if (c.reread_live and s.rr_live_raw is not None) else [])
+                k = int(c.reread_recent or c.learn_recent or 0)
+                own = own[-k:] if k > 0 else own
+                if own:
+                    # not clipped per window: the noise of single windows has to cancel in the mean
+                    rho = self.natural_rate()
+                    net = sum(n_ - rho * k_ for n_, k_ in own)
+                    if c.reread_mix:
+                        net /= (1.0 - rho)
+                    r = max((c.reread_pool_weight * r + net) / (c.reread_pool_weight + len(own)), 0.0)
+                if c.reread_spread_margin > 0:
+                    r += c.reread_spread_margin * self.reread_spread(r, len(own))
+            return r, nw
+        tobs = self._reread_recent(self._rr_obs(s)[0])
+        return self._reread_agg(s, self.prior_reread_turns(), tobs), len(tobs)
 
     def note_carry(self, key: str, tokens: float) -> None:
         """Whole-file Carry-over: size of the files carried into the window that is starting (tokens).
@@ -367,8 +609,8 @@ class LimitController:
             return E + self.productive_charge(replace(p, summary_fixed=p.summary_fixed + E) if E > 0 else p, r)
         L = best_threshold(p)
         per_turn = (f(L, p) if L is not None and math.isfinite(f(L, p)) else p.L0 + p.Lp) + c.beta * c.reread_turn_out
-        prior = c.reread_turns * per_turn
-        return self._reread_agg(s, prior, self._reread_recent(s.rr_cost_obs))
+        prior = self.prior_reread_turns() * per_turn
+        return self._reread_agg(s, prior, self._reread_recent(self._rr_obs(s)[1]))
 
     def _reread_prior_dropped(self, s: SessionState) -> bool:
         n = int(self.cfg.reread_prior_windows or 0)
@@ -460,12 +702,41 @@ class LimitController:
             return s.cached_after_compaction
         return s.first_prompt if s.first_prompt is not None else c.L0_fixed
 
+    def g_used(self, s: SessionState) -> float:
+        """Growth per turn inside L*: the session's g_hat, or its pooled forecast (g_shrink_weight)."""
+        own = s.g.value
+        W0 = self.cfg.g_shrink_weight
+        if W0 <= 0 or s.g.n == 0 or own <= 0:
+            return own
+        v = self.pool.get()
+        n = v["gn"]
+        if n < 2:
+            return own
+        mx, my = v["gx"] / n, v["gy"] / n
+        vxx, vxy = v["gxx"] - n * mx * mx, v["gxy"] - n * mx * my
+        slope = min(max(vxy / vxx, 0.0), 1.0) if vxx > 1e-9 else 1.0
+        x = math.log(own)
+        return math.exp(x + n / (W0 + n) * (my + slope * (x - mx) - x))
+
+    def _note_window_growth(self, s: SessionState) -> None:
+        """A window just ended (called before its state is reset): pair for the growth shrink."""
+        c = self.cfg
+        if c.g_shrink_weight <= 0:
+            return
+        if (s.gs_x is not None and s.window_turns >= max(c.g_shrink_min_turns, 2)
+                and s.window_start_prompt is not None and s.last_main_prompt is not None
+                and s.last_main_prompt > s.window_start_prompt):
+            x = s.gs_x
+            y = math.log((s.last_main_prompt - s.window_start_prompt) / (s.window_turns - 1))
+            self.pool.add(gn=1.0, gx=x, gy=y, gxx=x * x, gxy=x * y)
+        s.gs_x = math.log(s.g.value) if s.g.value > 0 else None
+
     def params(self, s: SessionState) -> Params | None:
         L0 = self.L0(s)
         if L0 is None:
             return None
         c = self.cfg
-        p = Params(L0=L0, Lp=self.Lp(s), g=s.g.value, alpha=c.alpha, beta=c.beta, phi=c.phi,
+        p = Params(L0=L0, Lp=self.Lp(s), g=self.g_used(s), alpha=c.alpha, beta=c.beta, phi=c.phi,
                    m=c.m, gamma=self.gamma(s), summary_out=self.summary_out(s), summary_fixed=c.summary_fixed)
         R = self.reread_term(s, p)
         return replace(p, summary_fixed=p.summary_fixed + R) if R > 0 else p
@@ -475,7 +746,7 @@ class LimitController:
         if not self.cfg.reread_charge or self.cfg.mode in ("off", "fixed") or self.L0(s) is None:
             return None
         c = self.cfg
-        p = Params(L0=self.L0(s), Lp=self.Lp(s), g=s.g.value, alpha=c.alpha, beta=c.beta, phi=c.phi,
+        p = Params(L0=self.L0(s), Lp=self.Lp(s), g=self.g_used(s), alpha=c.alpha, beta=c.beta, phi=c.phi,
                    m=c.m, gamma=self.gamma(s), summary_out=self.summary_out(s), summary_fixed=c.summary_fixed)
         return self.reread_term(s, p)
 
@@ -567,6 +838,7 @@ class LimitController:
             and s.last_main_prompt > (s.first_prompt or 0) + 2 * s.g.value
         ):
             window_start = True
+            self._note_window_growth(s)
             s.window_idx += 1
             s.n_compactions += 1
             s.cached_after_compaction = cached or s.cached_after_compaction
@@ -579,7 +851,10 @@ class LimitController:
             s.rent = 0.0
             s.rr_growth = 0.0
         elif s.last_main_prompt is not None:
-            s.g.add(prompt - s.last_main_prompt)
+            delta = prompt - s.last_main_prompt
+            if c.g_first_scale != 1.0 and s.window_idx == 0:
+                delta *= max(c.g_first_scale, 0.0)        # GEstimator.add ignores delta <= 0
+            s.g.add(delta)
             s.window_turns += 1
             if s.rr_growth_next:
                 s.rr_growth += max(prompt - s.last_main_prompt, 0.0)
@@ -624,7 +899,8 @@ class LimitController:
                      rent=rent, C=C, reread=self.reread_value(s),
                      reread_turns=(self.reread_turns_hat(s)[0] if c.reread_charge and c.mode not in ("off", "fixed") else None),
                      reread_obs=(self.reread_turns_hat(s)[1] if c.reread_charge and c.mode not in ("off", "fixed") else None),
-                     rr_growth=s.rr_growth if c.mode == "balance" else None)
+                     rr_growth=s.rr_growth if c.mode == "balance" else None,
+                     g_used=(self.g_used(s) if c.g_shrink_weight > 0 else None))
         s.last_decision = d
         s.prompts.append(prompt); s.kinds.append(kind); s.limits.append(limit)
         return d

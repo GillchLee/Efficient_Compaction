@@ -159,7 +159,7 @@ async def test_proxy_reports_rereads_and_injects_the_carry_block(tmp_path):
     assert seen[5]["input"][2] == seen[6]["input"][2]              # identical block on every request of the window
     recs = [json.loads(l) for l in open(tmp_path / "log.jsonl")]
     assert recs[2].get("reread_turn") is None and recs[3].get("reread_turn") is True
-    assert recs[5]["reread_window"] == {"window": 1, "turns": 1, "cost": round(s.rr_cost_obs[0])}
+    assert recs[5]["reread_window"] == {"window": 1, "turns": 1, "cost": round(s.rr_cost_obs[0]), "calls": 3}
     assert recs[5]["carry"]["files"] == ["src/a.rs"]
 
 
