@@ -7,6 +7,18 @@
 - 실행 환경: Docker 또는 Daytona 클라우드 샌드박스 (설정 파일에서 선택)
 - 조건: 압축 창 고정(40k / 80k / 120k / native) 또는 optlimit 가 매 턴 고르는 L\*; 과제당 3시간; 검증 거부 시 같은 대화로 이어가기
 
+## 현재 진행 중인 실험 (2026-12)
+
+Codex + Inkling 2 Mini(vLLM 자체 호스팅)로 DeepSWE 113과제와 Frontier-CS 96과제에서 formula 한도를 고정 한도와 비교하고 있습니다.
+
+| 위치 | 내용 |
+|---|---|
+| `probe/formula_v3/` | formula v3 / v5 (재읽기 턴을 세션 간 합산, 자연 발생률 차감, 성장률 축소) 결과 요약(`README.md`), 분석 스크립트, 조건별 설정 |
+| `probe/inkling_deepswe/`, `probe/inkling_frontiercs/` | 이전 단계: 과제별 비용 예산, 고정 한도 탐색, 재읽기 보정 |
+| `optlimit/controller.py` | 위 옵션들 (모두 기본 꺼짐; spec 키는 `probe/formula_v3/README.md` 표 참고) |
+
+지금까지의 결론: v3 는 벤치마크별 보정값 없이 두 벤치마크 모두에서 최적 고정 한도(DeepSWE 100K, Frontier-CS 60K)와 같은 비용에 도달하지만 더 낮추지는 못했습니다. 비용 곡선의 바닥이 평평해서(DeepSWE 90K–110K) 한도 선택만으로는 더 줄일 수 없고, 압축 뒤 재읽기 턴 자체를 줄이는 File Carry-over 가 다음 후보입니다(미실행).
+
 ## 구성
 
 기능별 디렉터리입니다. `LHTB/`(체크아웃 + 패치된 Harbor)만 외부 코드입니다.
