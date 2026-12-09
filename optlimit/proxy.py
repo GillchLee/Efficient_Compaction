@@ -116,6 +116,27 @@ def rewrite_api_threshold(body: dict, threshold: int) -> bool:
     return found
 
 
+async def _sse_events(chunks):
+    """Split a byte stream into SSE events: yields (event, separator); a trailing partial event comes with b""."""
+    buf = b""
+    async for chunk in chunks:
+        buf += chunk
+        while True:
+            i = buf.find(b"\n\n")
+            j = buf.find(b"\r\n\r\n")
+            if i < 0 and j < 0:
+                break
+            if j >= 0 and (i < 0 or j < i):
+                ev, buf = buf[:j], buf[j + 4:]
+                sep = b"\r\n\r\n"
+            else:
+                ev, buf = buf[:i], buf[i + 2:]
+                sep = b"\n\n"
+            yield ev, sep
+    if buf:
+        yield buf, b""
+
+
 def create_app(cfg: ProxyConfig) -> Starlette:
     ctl = LimitController(cfg.controller)
     rec = Recorder(cfg.log_path)
@@ -216,6 +237,103 @@ def create_app(cfg: ProxyConfig) -> Starlette:
         except Exception:
             logger.exception("dump failed")
 
+    def tracker_for(key: str) -> RereadTracker:
+        tr = trackers.get(key)
+        if tr is None:
+            tr = trackers[key] = RereadTracker(scan=cfg.controller.reread_scan, rule=cfg.controller.reread_rule,
+                                               natural_segment=int(cfg.controller.reread_natural_segment or 0))
+        return tr
+
+    def note_window_end(key: str, tr: RereadTracker, w: int, turns: float, cost: float) -> None:
+        """Hand the counts of the tracker window that just ended to the controller."""
+        if w >= 1:
+            ctl.note_reread(key, turns, cost, tr.last_calls)
+        elif tr.natural_segment > 0:
+            ctl.note_natural(key, tr.nat_flagged, tr.nat_turns)
+
+    async def track_rereads(request: Request, dialect, body: dict, key: str, kind: str, ws_hint: bool,
+                            meta: dict, tr: RereadTracker) -> bool:
+        """Re-read bookkeeping of one main / summary request: the tool calls new in it were issued by the
+        previous main response.  Closes the tracker turn, ends the tracker window at a window start (re-read
+        counts to the controller, carry-over block for the new window) and injects the carry-over block.
+        Returns True when the request body was changed."""
+        changed = False
+        n_new = 0
+        for ev in dialect.tool_events(body):
+            if ev.get("id"):
+                n_new += ev["id"] not in tr._seen_ids
+                tr.observe(ev["id"], ev.get("name") or "", ev.get("text") or "", ev.get("output"))
+        meta["new_tool_calls"] = n_new     # calls of the previous response (its width)
+        if tr.close_turn(last_cost.get(key, 0.0)):
+            meta["reread_turn"] = True
+            if kind == "main":
+                # this prompt carries the re-read output: Net rent leaves that growth out
+                ctl.note_reread_growth(key)
+        if kind == "main" and ws_hint and not pre_started.get(key):
+            w, turns, cost = tr.start_window()
+            pre_started[key] = True
+            note_window_end(key, tr, w, turns, cost)
+            meta["reread_window"] = {"window": w, "turns": turns, "cost": round(cost), "calls": tr.last_calls}
+            if w == 0 and tr.natural_segment > 0:
+                meta["reread_window"].update(nat_flagged=tr.nat_flagged, nat_turns=tr.nat_turns)
+            if w >= 1:
+                meta["phase_window"] = dict(tr.last_phase)
+            cc = cfg.controller
+            whole = ""
+            if cc.carry_whole > 0 and w >= 1:
+                # files re-read window after window: complete, from the client's disk
+                ip = request.client.host if request.client else ""
+                try:
+                    whole, wfiles, wskip = await whole_block(
+                        tr, lambda cmd: env_run(ip, cmd), cc.carry_whole, cc.carry_whole_after,
+                        order=cc.carry_order)
+                    meta["carry_whole"] = {"chars": len(whole), "files": wfiles, "left_out": wskip[:40]}
+                except Exception:
+                    logger.exception("whole-file carry failed; window starts without it")
+                    whole = ""
+            ctl.note_carry(key, len(whole) / CHARS_PER_TOKEN)
+            snap = tr.carry_block(cc.carry_files, cc.carry_item_tokens, order=cc.carry_order) if cc.carry_files > 0 else ""
+            carry[key] = "\n\n".join(x for x in (whole, snap) if x)
+            if carry[key]:
+                meta["carry"] = {"chars": len(carry[key]), "files": sorted(tr.carried)[:40]}
+            if reorient_text:
+                # behind the carried files: the instruction is the last thing before the work resumes
+                carry[key] = "\n\n".join(x for x in (carry[key], reorient_text) if x)
+                meta["reorient"] = cc.reorient
+        if kind == "main" and cfg.controller.reread_natural_live and tr.window == 0 and tr.natural_segment > 0:
+            # natural flags of window 0 so far, known before this turn's decision
+            ctl.note_natural_live(key, tr.nat_flagged, tr.nat_turns)
+        if kind == "main" and cfg.controller.reread_live and tr.window >= 1:
+            # running count of the window in progress, known before this turn's decision
+            ctl.note_reread_live(key, tr.reread_turns, tr.reread_cost, tr.calls)
+            meta["reread_live"] = {"window": tr.window, "turns": tr.reread_turns, "cost": round(tr.reread_cost)}
+        if carry.get(key) and dialect.inject_carry(body, carry[key]):
+            changed = True
+            meta["carry_injected"] = True
+        return changed
+
+    async def budget_stop(request: Request, dialect, body: dict, key: str, path: str, meta: dict,
+                          t0: float) -> Response:
+        """The session has spent its dollar budget: send a short tool-less request instead and relay its answer."""
+        stop_body = {"model": cfg.model_rewrite.get(body.get("model"), body.get("model")),
+                     "input": [{"type": "message", "role": "user",
+                                "content": [{"type": "input_text", "text": STOP_TEXT}]}],
+                     "stream": bool(body.get("stream")), "store": False, "max_output_tokens": 2000}
+        meta.update({"action": "budget_stop", "spent_usd": round(spent.get(key, 0.0), 5), "budget_usd": budget_usd})
+        try:
+            sreq = client.build_request("POST", upstream_for(path), headers=fwd_headers(request, dialect.name),
+                                        content=json.dumps(stop_body).encode("utf-8"))
+            sresp = await client.send(sreq, stream=True)
+        except httpx.HTTPError as exc:
+            logger.error("budget stop: upstream error: %s", exc)
+            return JSONResponse({"error": {"message": f"optlimit upstream error: {exc}"}}, status_code=502)
+        meta.update({"status": sresp.status_code, "latency_ms": round((time.monotonic() - t0) * 1000)})
+        rec.write(meta)
+        logger.info("budget_stop %s session=%s spent=%.4f", meta["id"], key[:12], spent.get(key, 0.0))
+        sh = {k: v for k, v in sresp.headers.items() if k.lower() not in _STRIP_RESP}
+        return StreamingResponse(sresp.aiter_bytes(), status_code=sresp.status_code, headers=sh,
+                                 background=BackgroundTask(sresp.aclose))
+
     async def handle(request: Request) -> Response:
         t0 = time.monotonic()
         raw = await request.body()
@@ -258,67 +376,9 @@ def create_app(cfg: ProxyConfig) -> Starlette:
             ctl.note_kind(key, kind)
             changed = False
             if kind in ("main", "summary"):
-                # tool calls new in this request were issued by the previous main response
-                tr = trackers.get(key)
-                if tr is None:
-                    tr = trackers[key] = RereadTracker(scan=cfg.controller.reread_scan, rule=cfg.controller.reread_rule,
-                                                       natural_segment=int(cfg.controller.reread_natural_segment or 0))
+                tr = tracker_for(key)
                 try:
-                    n_new = 0
-                    for ev in dialect.tool_events(body):
-                        if ev.get("id"):
-                            n_new += ev["id"] not in tr._seen_ids
-                            tr.observe(ev["id"], ev.get("name") or "", ev.get("text") or "", ev.get("output"))
-                    meta["new_tool_calls"] = n_new     # calls of the previous response (its width)
-                    if tr.close_turn(last_cost.get(key, 0.0)):
-                        meta["reread_turn"] = True
-                        if kind == "main":
-                            # this prompt carries the re-read output: Net rent leaves that growth out
-                            ctl.note_reread_growth(key)
-                    if kind == "main" and ws_hint and not pre_started.get(key):
-                        w, turns, cost = tr.start_window()
-                        pre_started[key] = True
-                        if w >= 1:
-                            ctl.note_reread(key, turns, cost, tr.last_calls)
-                        elif tr.natural_segment > 0:
-                            ctl.note_natural(key, tr.nat_flagged, tr.nat_turns)
-                        meta["reread_window"] = {"window": w, "turns": turns, "cost": round(cost), "calls": tr.last_calls}
-                        if w == 0 and tr.natural_segment > 0:
-                            meta["reread_window"].update(nat_flagged=tr.nat_flagged, nat_turns=tr.nat_turns)
-                        if w >= 1:
-                            meta["phase_window"] = dict(tr.last_phase)
-                        cc = cfg.controller
-                        whole = ""
-                        if cc.carry_whole > 0 and w >= 1:
-                            # files re-read window after window: complete, from the client's disk
-                            ip = request.client.host if request.client else ""
-                            try:
-                                whole, wfiles, wskip = await whole_block(
-                                    tr, lambda cmd: env_run(ip, cmd), cc.carry_whole, cc.carry_whole_after,
-                                    order=cc.carry_order)
-                                meta["carry_whole"] = {"chars": len(whole), "files": wfiles, "left_out": wskip[:40]}
-                            except Exception:
-                                logger.exception("whole-file carry failed; window starts without it")
-                                whole = ""
-                        ctl.note_carry(key, len(whole) / CHARS_PER_TOKEN)
-                        snap = tr.carry_block(cc.carry_files, cc.carry_item_tokens, order=cc.carry_order) if cc.carry_files > 0 else ""
-                        carry[key] = "\n\n".join(x for x in (whole, snap) if x)
-                        if carry[key]:
-                            meta["carry"] = {"chars": len(carry[key]), "files": sorted(tr.carried)[:40]}
-                        if reorient_text:
-                            # behind the carried files: the instruction is the last thing before the work resumes
-                            carry[key] = "\n\n".join(x for x in (carry[key], reorient_text) if x)
-                            meta["reorient"] = cc.reorient
-                    if kind == "main" and cfg.controller.reread_natural_live and tr.window == 0 and tr.natural_segment > 0:
-                        # natural flags of window 0 so far, known before this turn's decision
-                        ctl.note_natural_live(key, tr.nat_flagged, tr.nat_turns)
-                    if kind == "main" and cfg.controller.reread_live and tr.window >= 1:
-                        # running count of the window in progress, known before this turn's decision
-                        ctl.note_reread_live(key, tr.reread_turns, tr.reread_cost, tr.calls)
-                        meta["reread_live"] = {"window": tr.window, "turns": tr.reread_turns, "cost": round(tr.reread_cost)}
-                    if carry.get(key) and dialect.inject_carry(body, carry[key]):
-                        changed = True
-                        meta["carry_injected"] = True
+                    changed = await track_rereads(request, dialect, body, key, kind, ws_hint, meta, tr)
                 except Exception:
                     logger.exception("re-read tracking failed; request forwarded unchanged")
             if cfg.dump_dir:
@@ -339,24 +399,7 @@ def create_app(cfg: ProxyConfig) -> Starlette:
                 logger.info("reject %s session=%s turn=%d est=%d", req_id, key[:12], ctl.session(key).turn_idx, est)
                 return JSONResponse(err, status_code=status)
             if budget_usd > 0 and kind == "main" and dialect.name == "responses" and spent.get(key, 0.0) >= budget_usd:
-                stop_body = {"model": cfg.model_rewrite.get(body.get("model"), body.get("model")),
-                             "input": [{"type": "message", "role": "user",
-                                        "content": [{"type": "input_text", "text": STOP_TEXT}]}],
-                             "stream": bool(body.get("stream")), "store": False, "max_output_tokens": 2000}
-                meta.update({"action": "budget_stop", "spent_usd": round(spent.get(key, 0.0), 5), "budget_usd": budget_usd})
-                try:
-                    sreq = client.build_request("POST", upstream_for(path), headers=fwd_headers(request, dialect.name),
-                                                content=json.dumps(stop_body).encode("utf-8"))
-                    sresp = await client.send(sreq, stream=True)
-                except httpx.HTTPError as exc:
-                    logger.error("budget stop: upstream error: %s", exc)
-                    return JSONResponse({"error": {"message": f"optlimit upstream error: {exc}"}}, status_code=502)
-                meta.update({"status": sresp.status_code, "latency_ms": round((time.monotonic() - t0) * 1000)})
-                rec.write(meta)
-                logger.info("budget_stop %s session=%s spent=%.4f", req_id, key[:12], spent.get(key, 0.0))
-                sh = {k: v for k, v in sresp.headers.items() if k.lower() not in _STRIP_RESP}
-                return StreamingResponse(sresp.aiter_bytes(), status_code=sresp.status_code, headers=sh,
-                                         background=BackgroundTask(sresp.aclose))
+                return await budget_stop(request, dialect, body, key, path, meta, t0)
             changed = dialect.prepare_request(body) or changed
             if cfg.rewrite_api_compaction and kind == "main":
                 L, _ = ctl.limit(ctl.session(key))
@@ -404,10 +447,7 @@ def create_app(cfg: ProxyConfig) -> Starlette:
                     tr = trackers.get(key)
                     if tr is not None:
                         w, turns, cost = tr.start_window()
-                        if w >= 1:
-                            ctl.note_reread(key, turns, cost, tr.last_calls)
-                        elif tr.natural_segment > 0:
-                            ctl.note_natural(key, tr.nat_flagged, tr.nat_turns)
+                        note_window_end(key, tr, w, turns, cost)
                         carry[key] = ""
                         ctl.note_carry(key, 0.0)
                 state["signal"] = signal_for(d, int(u["prompt"]), key if kind == "main" else None)
@@ -447,24 +487,9 @@ def create_app(cfg: ProxyConfig) -> Starlette:
         ctype = resp.headers.get("content-type", "")
         if "text/event-stream" in ctype:
             async def stream():
-                buf = b""
                 try:
-                    async for chunk in resp.aiter_bytes():   # decoded, in case the upstream compresses anyway
-                        buf += chunk
-                        while True:
-                            i = buf.find(b"\n\n")
-                            j = buf.find(b"\r\n\r\n")
-                            if i < 0 and j < 0:
-                                break
-                            if j >= 0 and (i < 0 or j < i):
-                                ev, buf = buf[:j], buf[j + 4:]
-                                sep = b"\r\n\r\n"
-                            else:
-                                ev, buf = buf[:i], buf[i + 2:]
-                                sep = b"\n\n"
-                            yield D.rewrite_sse_event(ev, dialect, on_usage, state["signal"]) + sep
-                    if buf:
-                        yield D.rewrite_sse_event(buf, dialect, on_usage, state["signal"])
+                    async for ev, sep in _sse_events(resp.aiter_bytes()):   # decoded, in case the upstream compresses anyway
+                        yield D.rewrite_sse_event(ev, dialect, on_usage, state["signal"]) + sep
                 finally:
                     finish(resp.status_code)
             return StreamingResponse(stream(), status_code=resp.status_code, headers=resp_headers,
